@@ -9,8 +9,10 @@ import {
 } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { ensureCodexShortcuts } from "./keybindings.mjs";
 import { selectLaunchAgentNode } from "./node-path.mjs";
+import { installPythonRuntime } from "./python-runtime.mjs";
 
 const home = homedir();
 const uid = process.getuid();
@@ -60,6 +62,11 @@ try {
 
 await mkdir(appRoot, { recursive: true, mode: 0o700 });
 await chmod(appRoot, 0o700);
+const launchAgentPython = installPythonRuntime({
+  python,
+  venv,
+  requirements: resolve("standalone/requirements.txt")
+});
 await mkdir(agentsRoot, { recursive: true });
 await mkdir(userApplications, { recursive: true });
 const legacyAgents = (await readdir(agentsRoot))
@@ -84,31 +91,6 @@ async function validJsonObject(file) {
   }
 }
 
-async function ensureCodexShortcut(command, key) {
-  const path = join(home, ".codex", "keybindings.json");
-  await mkdir(dirname(path), { recursive: true });
-  let entries = [];
-  try {
-    const parsed = JSON.parse(await readFile(path, "utf8"));
-    if (!Array.isArray(parsed)) throw new Error("not an array");
-    entries = parsed;
-  } catch {
-    try {
-      const backup = `${path}.invalid-${Date.now()}.bak`;
-      await cp(path, backup);
-      console.warn(`Invalid Codex keybindings preserved at: ${backup}`);
-    } catch {
-      // No existing file needs to be retained.
-    }
-  }
-  if (entries.some((entry) => entry?.command === command)) return;
-  entries.push({ command, key });
-  await writeFile(path, `${JSON.stringify(entries, null, 2)}\n`, {
-    mode: 0o600
-  });
-  console.log(`Added Codex shortcut: ${command} → ${key}`);
-}
-
 let hasUserTheme = await validJsonObject(userTheme);
 if (!hasUserTheme) {
   try {
@@ -128,10 +110,9 @@ if (!hasUserTheme) {
 if (!hasUserTheme) {
   await writeFile(userTheme, userThemeTemplate, { mode: 0o600 });
 }
-await ensureCodexShortcut(
-  "realtimeVoice.toggleMicrophoneMute",
-  "Command+Alt+M"
-);
+if (!process.argv.includes("--no-shortcuts")) {
+  await ensureCodexShortcuts(join(home, ".codex", "keybindings.json"));
+}
 
 try {
   await readFile(legacyTheme);
@@ -223,52 +204,7 @@ const bridgeInfo = `<?xml version="1.0" encoding="UTF-8"?>
 `;
 await writeFile(join(bridgeContents, "Info.plist"), bridgeInfo);
 
-const bridgeLauncher = `#!/bin/zsh
-set -u
-unsetopt BG_NICE
-
-codex_binary="/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"
-bridge_log="$HOME/Library/Logs/openCodexMicro-codex-bridge.log"
-
-if [[ ! -x "$codex_binary" ]]; then
-  /usr/bin/osascript -e 'display alert "Codex Bridge" message "Codex was not found at /Applications/ChatGPT.app." as critical'
-  exit 1
-fi
-
-if /usr/bin/pgrep -x ChatGPT >/dev/null 2>&1; then
-  /usr/bin/osascript -e 'tell application id "com.openai.codex" to quit'
-  for attempt in {1..80}; do
-    /usr/bin/pgrep -x ChatGPT >/dev/null 2>&1 || break
-    /bin/sleep 0.1
-  done
-fi
-
-if /usr/bin/pgrep -x ChatGPT >/dev/null 2>&1; then
-  /usr/bin/osascript -e 'display alert "Codex Bridge" message "Codex did not quit, so bridge parameters could not be applied. Quit Codex and try again." as critical'
-  exit 1
-fi
-
-/usr/bin/nohup "$codex_binary" \\
-  --remote-debugging-address=127.0.0.1 \\
-  --remote-debugging-port=9222 \\
-  --remote-allow-origins=http://127.0.0.1:9222 \\
-  >>"$bridge_log" 2>&1 &
-
-for attempt in {1..300}; do
-  if /usr/bin/curl --noproxy '*' --silent --fail --max-time 0.2 \\
-    http://127.0.0.1:9222/json/version >/dev/null 2>&1; then
-    exit 0
-  fi
-  if ! /usr/bin/pgrep -x ChatGPT >/dev/null 2>&1; then
-    break
-  fi
-  /bin/sleep 0.1
-done
-
-/usr/bin/osascript -e 'display alert "Codex Bridge" message "Codex started, but the bridge endpoint is unavailable. Task keys will use the slower native fallback. Quit Codex and launch Codex Bridge again." as critical'
-exit 1
-`;
-await writeFile(bridgeExecutable, bridgeLauncher, { mode: 0o755 });
+await cp(resolve("scripts/bridge-launcher.zsh"), bridgeExecutable);
 await chmod(bridgeExecutable, 0o755);
 execFileSync("/usr/bin/codesign", [
   "--force",
@@ -279,20 +215,12 @@ execFileSync("/usr/bin/codesign", [
 ], { stdio: "ignore" });
 console.log(`Codex Bridge app installed at: ${bridgeApp}`);
 
-execFileSync(python, ["-m", "venv", venv], { stdio: "inherit" });
-execFileSync(join(venv, "bin", "pip"), [
-  "install",
-  "--disable-pip-version-check",
-  "-r",
-  join(appRoot, "requirements.txt")
-], { stdio: "inherit" });
-
 const d200Plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>io.opencodexmicro.d200</string>
   <key>ProgramArguments</key><array>
-    <string>${xml(join(venv, "bin", "python"))}</string>
+    <string>${xml(launchAgentPython)}</string>
     <string>${xml(join(appRoot, "d200.py"))}</string>
   </array>
   <key>EnvironmentVariables</key><dict>
