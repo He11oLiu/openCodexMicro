@@ -28,37 +28,39 @@ and `standalone/d200.py` are not there, ask for the openCodexMicro checkout.
 2. Verify macOS, Node.js 20+, Python 3.11+ with `venv`, Codex Desktop, and the
    Ulanzi D200 connection.
 3. Before editing `~/.codex/keybindings.json`, explicitly ask whether the user
-   wants shortcut changes. If yes, ask for or confirm the desired mappings,
-   preserve unrelated entries, and validate the final JSON. If no, leave it
-   untouched.
+   wants shortcut changes. Explain that setup adds missing Fast
+   (`Command+Alt+T`), Fork (`Command+Alt+F`), and Mic (`Command+Alt+Shift+M`)
+   bindings only when their combinations are free. It preserves existing
+   overrides and disabled commands. The old Mic binding `Command+Alt+M`
+   can conflict with `page.addComment`. Confirm any proposed edits and
+   validate the final JSON. If changes are declined, use `--no-shortcuts`.
 4. Explicitly ask whether to start the daemon after installation.
-5. Explain that action keys require:
-   - System Settings → Privacy & Security → Accessibility for the installed
-     Python process;
-   - Automation access to `System Events` when macOS prompts;
-   - USB access to the D200.
+5. Explain the permissions required for the selected mode.
+   - The D200 needs USB access.
+   - Local-only shortcuts need Accessibility for the installed Python process
+     and Automation access to `System Events` when macOS prompts.
+   - Bridge dictation needs microphone access in the desktop app.
 6. Before installation, ensure there is at most one recognized D200 daemon.
    The installer may replace the managed openCodexMicro or legacy
    CodexKeyboard LaunchAgent, but it must not run beside a manually started
    `d200.py`. If an unmanaged or ambiguous process exists, do not start another
    daemon; show its PID and command and ask before stopping it.
-7. Install with:
+7. Run `npm install`, then run setup once with the flags matching the
+   user's choices.
 
-   ```bash
-   npm install
-   npm run setup
-   ```
-
-   If the user does not want the daemon started, run:
-
-   ```bash
-   npm run setup -- --no-start
-   ```
+   | Shortcut changes | Start services | Setup command |
+   | --- | --- | --- |
+   | Yes | Yes | `npm run setup` |
+   | No | Yes | `npm run setup -- --no-shortcuts` |
+   | Yes | No | `npm run setup -- --no-start` |
+   | No | No | `npm run setup -- --no-shortcuts --no-start` |
 
 8. If started, verify both launchd ownership and process cardinality:
 
    ```bash
    launchctl print "gui/$(id -u)/io.opencodexmicro.d200"
+   launchctl print "gui/$(id -u)/io.opencodexmicro.bridge"
+   curl --noproxy '*' http://127.0.0.1:17373/health
    ps -axo pid=,ppid=,command= | rg \
      '[Pp]ython.*(openCodexMicro|CodexKeyboard).*(d200\.py)|[Pp]ython.*d200\.py'
    find "$HOME/Library/LaunchAgents" -maxdepth 1 -type f \
@@ -72,9 +74,10 @@ and `standalone/d200.py` are not there, ask for the openCodexMicro checkout.
    `io.opencodexmicro.d200`, and only its current plist. Treat a missing D200 as
    a device/USB issue, not a failed daemon install. A slow HID write warning
    alone does not indicate a duplicate daemon.
-   When Bridge is healthy, confirm `/state` reports renderer slots and the D200
-   log reports `source` as `bridge`; normal Codex launch should report the
-   `native-local` fallback and must not start SSH monitors.
+   If `/health` reports `codexConnected` as `true`, verify six renderer slots
+   in `/state` and `source` set to `bridge` in the driver snapshot. Empty slots
+   are valid. The Micro settings page can show no device on current builds.
+   Normal launch should report `native-local` without starting SSH monitors.
 9. If daemon start was declined, verify that the managed job is not running.
 10. Report whether shortcuts changed, whether the daemon started, its single
     PID, which permissions still need user action, and the verification result.

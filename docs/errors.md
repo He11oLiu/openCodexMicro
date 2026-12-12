@@ -45,13 +45,13 @@
 - 五个任务对齐 Codex Micro 默认 Most Recent 顺序。新建或重新活动的用户 rollout 本地直接晋升，`thread/list` 只负责补齐和对账，不能成为显示热路径。
 - Codex 管理的每台活动 SSH host 只维持一条长连接；远端 rollout 必须通过 inotify 增量推送，禁止定时 SSH 扫目录。
 - SSH 掉线保留最后 lifecycle，只设置 `hostOnline=false`；重连后 inventory 和 rollout 尾部重新对账，禁止把网络故障映射为任务 error。
-- Bridge 导航必须使用 D200 当前槽位的明确 thread ID，通过 Codex Micro
-  event bus 交给 Codex 自己解析 host/project assignment；禁止退回 pinned
-  task 会占位的 `Command+1…9`。
+- Bridge 导航必须使用 D200 当前槽位的明确 thread ID。新版通过
+  `threadSelection`、旧版通过 Micro 事件交给 Codex 解析项目和主机。
+  保留槽位间的空位，禁止按侧边栏序号或 `Command+1…9` 跳转。
 - Steer 必须调用 renderer 暴露的真实 Steer action。找不到 action 时保持 no-op
   并记录失败；禁止回退到 Enter 组合键，因为它可能发送或排队。
-- Mic 必须保留 down/up 两个物理阶段并映射到 Micro `ACT10`；不能只在按下时
-  模拟一次快捷键。
+- Bridge 必须保留 Mic 的 down/up 两个阶段。新版对应听写开始与结束，
+  旧版使用 Micro `ACT10`。断线时释放仍按住的 Mic。
 - Bridge 已经接管动作时，HTTP 超时或 503 后不能再用 AppleScript 重放。
   renderer 可能已经执行但响应丢失，重放会造成双重 New/Fork/Submit，或把
   Fast、Pin、Mic 这类 toggle 立即切回原状态。只有 source 明确切换到
@@ -64,7 +64,7 @@
   WebSocket 暴露给非本机来源。
 - Bridge launcher 不能用过短的固定窗口判断失败。Codex 冷启动可能超过六秒；
   当前至少等待三十秒，并在进程提前退出时才提前失败。adapter 对短暂 renderer
-  重载保留五秒迟滞，不能因三次 250ms poll 失败就误切 local-only。
+  重载保留五秒迟滞。首次连接时没有可保留的画面，直接使用本机回退。
 - 非 Bridge 模式必须明确标记为 local-only；禁止默认建立远端 SSH monitor。
 - inventory/recent 事件先写入 staged logical frame，经过短静默窗口只发布最终 revision；禁止首查和补查各自启动一次 HID 事务。
 - profile 传完不等于画面已经提交。像素摘要、五键 thread 映射和缓存必须在固件激活命令成功后原子切换。

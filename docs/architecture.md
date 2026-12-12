@@ -1,42 +1,39 @@
 # Architecture
 
-openCodexMicro 默认直接消费 Codex renderer 已聚合的 Micro store；native
-app-server/rollout 只在 Bridge 不可用时提供 local-only fallback。
+Bridge 从桌面端读取任务状态和顺序。Bridge 不可用时，驱动从本机
+app-server 和 rollout 获取任务。两个来源都可以使用本机周额度。
 
 ## Codex state
 
 ```text
-Codex renderer Micro store
-  ├─ 本机与多个 SSH host 的任务
-  ├─ Most Recent / status / selected
+Codex renderer Micro model
+  ├─ 本机和 Codex 管理的 SSH 任务
+  ├─ 任务来源 / 顺序 / 状态 / 选中项
   └─ thread → project / host assignment
                     │
              CDP cached snapshot (500ms)
                     │
              CodexStateAdapter ──────────────> D200 profile queue ──> USB HID
                     │
-          Bridge 不可用（连续五秒）
+           任务回退或补充周额度
                     v
        NativeCodex(enable_remote=False)
           └─ 本机 app-server + rollout/kqueue
-
-任务键 ──> Bridge HTTP ──> Micro event bus（含临时 client thread）
-Fast/Fork/Submit ────────> Micro action down/up
-Pin/New ──> Bridge HTTP ──> renderer 对应语义控件
-Steer ───> Bridge HTTP ──> renderer 真实 Steer action
-Mic ─────> Bridge HTTP ──> Micro ACT10 down/up
 ```
 
-`CodexStateAdapter` 每 250ms 读取 sidecar 的内存缓存；sidecar 每 500ms 通过
-CDP 更新一次。`/state` 本身不执行 CDP，因此 D200 polling 不会放大 renderer
-负载。enable 阶段定位并缓存 Micro bus；首次 snapshot 复用这个 bus，只加载
-slot-signals 并扫描 React Fiber，定位 store node、resolver、context map 和
-rate-limit query clients。bus 缓存缺失时只探测定向的 Codex/Micro assets，不再
-顺序导入全部 renderer assets。snapshot source 保存到 renderer 的
-`Symbol.for("codex-keyboard-micro-snapshot-source")`。后续 snapshot 直接读这些
-引用，但 source 最多缓存两秒；TTL 到期、root/store 失效或六个 slot/id 校验
-失败时清除缓存并重新发现。因此 agent 启动、完成或切换后不会永久读取旧 store，
-同时绝大多数 500ms snapshot 仍是亚毫秒到数毫秒的热读取。
+`CodexStateAdapter` 每 250ms 读取 sidecar 的内存缓存。sidecar 每 500ms
+通过 CDP 更新一次，`/state` 请求只读缓存。
+
+桌面端 26.1209.32027 使用数字命名的 Rspack 资源。Bridge 从当前页面的入口脚本
+获取运行时，通过 Micro 灯光模型的特征定位槽位信号。在模型尚未加载时，
+只加载对应的 Micro 模块。Bridge 从 React 当前树中匹配信号的作用域，读取
+六个有序槽位与查询缓存。导航监听器或命令调度器缺失时，Bridge 报告未就绪。
+旧版继续使用具名的 slot-signals 模块和 store。诊断字段
+`bridgeSnapshot.renderer` 分别为 `signals` 和 `legacy`。
+
+两种路径都将槽位引用缓存至多两秒。React 根节点被替换、信号图被释放、
+读取失败或槽位 ID 不再依次为 0 到 5 时，立即重新发现。D200 只显示前五个
+槽位，空位保留，后续任务不会向前补位。
 
 CDP usage 会探测旧的 `rate-limit-status` 以及其他包含 rate-limit 数据的 query，
 并兼容 camelCase/snake_case 包装与 window 字段。只有 weekly window 的时长和数值
@@ -48,20 +45,22 @@ Bridge slots/导航，并仅从本机 app-server 合并 usage；`usageSource` �
 `cdp` 或 `native`，因此 `connected=true` 不再阻止用量 fallback。D200 只渲染
 `usageAvailable=true` 的数据，provider 失败时不会继续显示旧窗口。
 
-Micro store 自己负责本机/远端统一排序、状态与 host assignment。D200 只取前五
-个 slot，不再建立第二套 SSH/SQLite 聚合。slot 的 `client-new-thread:<uuid>`
-临时键会原样经过 Bridge；Codex 晋升为正式 conversation UUID 后，下一个 snapshot
-原子替换 D200 映射。
+冷启动时若 Bridge 不可用，驱动立即启动本机模式。已连接后若 Bridge 短暂
+中断，驱动保留最后的画面五秒。恢复时优先使用 renderer 的任务，只在需要
+补充额度时保留本机数据源。`--native-state` 诊断是唯一启用远端监控的入口。
 
-Bridge 连续不可用五秒后，adapter 才创建 `NativeCodex(enable_remote=False)`；
-短暂的 sidecar 请求失败或 renderer 重载继续保留最后一个 Bridge framebuffer，
-不会闪切 local-only。
-fallback 使用本机 app-server inventory、rollout/kqueue lifecycle 与本机 deep
-link，不创建 SSH 进程。Bridge 恢复后立即关闭 fallback。旧的远端 monitor 仍可
-用 `--native-state` 显式诊断；远端 SQLite schema 不兼容时保留上一 inventory，
-记录 host error，并扫描 rollout 降级运行。
+本机模式优先使用桌面应用的 `Contents/Resources/codex-cli/bin/codex`，
+兼容旧版 `Contents/Resources/codex` 和 PATH 中的 CLI。
+`thread/list` 返回的已读状态与 rollout 生命周期共同决定按键状态。
+对于只有压缩文件的任务，驱动保留清单信息，在原始 JSONL 恢复后重新注册
+监听并限量读取文件尾。周额度查询在后台运行，避免网络请求阻塞任务更新。
+一次性诊断和刷新会限时等待首个额度结果。
 
-`Codex Bridge.app` 用三个参数启动真实 Codex：
+## Navigation and commands
+
+`Codex Bridge.app` 通过 `com.openai.codex` 定位桌面应用。普通模式下已有
+运行实例时会提示用户退出。冷启动时使用以下参数，确认本机调试端口返回
+Codex 的主页面和同端口的回环 WebSocket 后才报告就绪。
 
 ```text
 --remote-debugging-address=127.0.0.1
@@ -69,23 +68,16 @@ link，不创建 SSH 进程。Bridge 恢复后立即关闭 fallback。旧的远�
 --remote-allow-origins=http://127.0.0.1:9222
 ```
 
-bridge sidecar 只监听 `127.0.0.1:17373`，持久连接 Codex 主 renderer。它启用
-Codex Micro gate，找到内部 event bus，先派发 `connected` 设备状态，再按
-D200 的明确 thread ID 派发官方 `codex-micro-hid-event`。Codex 自己解析保存的
-thread → host/project assignment，因此同一接口可切换本机和 SSH 任务。该路径
-不移动鼠标、不打开菜单，也不受 pinned task 或 `Command+1…9` 数量限制。
-Mic 通过 Micro 的 `ACT10` down/up 事件保留按下/抬起语义。Steer 聚焦当前可见
-composer 并直接点击 renderer 的真实 Steer action；这会复用 Codex 内部的
-本机/远端 host 路由，且不会把失败误退化成普通发送。
+sidecar 监听 `127.0.0.1:17373`，复用主页面的 CDP 连接。新版 Bridge 将
+实体键当前显示的任务 ID 通过 `navigate-to-route` 的 `threadSelection`
+交给 Codex 解析项目和主机。正式 UUID 和 `client-new-thread:<uuid>` 都按
+单个路径段编码。Fast、Fork、Pin、New、Submit、Steer 分别在按下时派发
+一次对应的桌面命令。Mic 按下与抬起分别触发听写开始和结束。新版不会修改
+Micro 的设备连接状态。
 
-Bridge 模式下 Fast、Fork、Submit 同样使用 Micro action 的 down/up 事件。
-Pin 和 New 没有独立的 Micro 固定槽位，因此 Bridge 调用当前 task 的 Pin/Unpin
-按钮和 renderer 的 New chat 按钮。HTTP 超时或 503 后不使用 AppleScript 重放：
-renderer 可能已经执行动作但响应丢失，重放会造成双重 New/Fork/Submit 或反向
-切换。只有 adapter 明确进入 local-only source 后才使用配置快捷键。
-
-普通方式启动 Codex 时没有 9222 endpoint。默认 D200 只显示本机 fallback 任务，
-并使用 `codex://threads/<id>`；远端任务必须通过 Bridge 的 renderer 路由。
+旧版 Bridge 保留 Micro 事件和对应控件路径。两种模式都禁止在 HTTP 超时
+或 503 后重放动作。仅在明确切换到本机模式后，驱动才使用配置的快捷键与
+`codex://threads/<id>` 本机链接。远端任务和 Steer 在该模式下停用。
 
 ## D200 input and output
 
@@ -107,19 +99,19 @@ renderer 可能已经执行动作但响应丢失，重放会造成双重 New/For
 
 固定功能键从磁盘预渲染素材读取并缓存。只有变化的任务键或 Usage 会进入线上的 sparse profile；未变化任务键与固定键不重新传输。D200 固件时钟不属于图片 profile，驱动每 30 秒发送 mode 1 保活。
 
+未接入键盘时只重试 USB 探测。每次接入建立独立的队列、工作线程和状态
+适配器。断开时丢弃旧会话的待处理动作。若 Mic 仍处于按下状态，驱动会
+尝试补发释放事件。
+
 ## Installation boundary
 
-安装器 `scripts/install.mjs`：
+安装器 `scripts/install.mjs` 先验证 Python 3.11+ 和 Node 20+，再安装
+`hidapi` 和 Pillow。若旧虚拟环境指向已移除的解释器，安装器会先备份
+该目录，依赖安装失败时恢复原目录。
 
-- 复制 Python 驱动、主题和素材；
-- 创建隔离 venv 并安装 `hidapi`、Pillow；
-- 要求 Python 3.11 或更高版本；
-- 迁移旧 CodexKeyboard 主题并清理旧服务；
-- 写入 openCodexMicro 用户级 LaunchAgent。
-- 构建并安装 loopback bridge sidecar LaunchAgent；
-- Bridge LaunchAgent 优先使用稳定 Homebrew Node symlink，并允许
-  `CODEX_KEYBOARD_NODE` 覆盖；
-- 生成、签名并安装 `~/Applications/Codex Bridge.app`；
-- 在 Mic command 缺失时补充 `Command+Alt+M`，保留已有用户覆盖。
+安装器保留用户主题，复制驱动与资源，生成两个 LaunchAgent 并安装签名的
+`~/Applications/Codex Bridge.app`。Bridge 优先使用 Homebrew 的稳定 Node
+路径，也可通过 `CODEX_KEYBOARD_NODE` 覆盖。默认只补齐缺失且无冲突的
+Fast、Fork 和 Mic 快捷键，可用 `--no-shortcuts` 跳过。
 
 卸载器删除 openCodexMicro 以及已识别的旧 CodexKeyboard LaunchAgent 和运行目录。

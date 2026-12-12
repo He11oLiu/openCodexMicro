@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- Support Codex Desktop 26.1209.32027 and its bundled CLI 0.177.3. Read
+  live Micro signals, preserve empty slots, route the displayed thread ID
+  through Codex, and use renderer commands and dictation events. Keep the
+  older Micro event path for previous desktop builds.
+- Locate the desktop app by bundle ID and check the main renderer during
+  startup. Leave an already running desktop session open.
+- Recover broken Python environments during setup. Add missing Fast, Fork,
+  and Mic shortcuts when free, or use `--no-shortcuts` to skip these changes.
+  Review older Mic bindings for conflicts with the Page comment shortcut.
+- Restore local rollout monitoring after decompression, use thread read
+  receipts, and fetch usage without delaying the first task display.
+- Isolate USB sessions, preserve task routing across refreshes, and release
+  a held Mic on disconnect. Stop local monitoring when the D200 is absent.
+
+Run `npm run setup` to update an existing installation. Quit the desktop
+app and open the regenerated `Codex Bridge.app` to use the renderer path.
+
 ## 0.3.2 — 2026-08-27
 
 ### Fixed

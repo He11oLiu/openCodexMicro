@@ -5,21 +5,20 @@ keeps device-specific visuals in a separate theme file.
 
 ## Action mapping
 
-| D200 key | Function | Native action |
-| --- | --- | --- |
-| 1–5 | Recent tasks | Bridge Micro store/event bus; normal launch: local-only fallback |
-| 6 | Fast | Bridge Micro `ACT06` down/up; shortcut fallback |
-| 7 | Usage / Focus | Focus Codex |
-| 8 | Pin | Bridge invokes the active task's Pin/Unpin control; shortcut fallback |
-| 9 | New | Bridge invokes the renderer's New chat control; shortcut fallback |
-| 10 | Fork | Bridge Micro `ACT09` down/up; shortcut fallback |
-| 11 | Steer | Bridge invokes the visible composer's real Steer action |
-| 12 | Mic | Bridge Micro `ACT10` down/up; configured shortcut fallback |
-| 13 | Submit | Bridge Micro `ACT12` down/up; shortcut fallback |
-| 14 | Clock / Focus | Focus Codex |
+| D200 key | Function | Current Bridge builds | Local-only mode |
+| --- | --- | --- | --- |
+| 1–5 | Tasks | Open the task shown in that Micro slot | Open a local thread link |
+| 6 | Fast | Toggle Fast | Shortcut |
+| 7 | Usage / Focus | Focus Codex | Focus Codex |
+| 8 | Pin | Pin or unpin the active task | Shortcut |
+| 9 | New | Open a new task | Shortcut |
+| 10 | Fork | Fork the active thread | Shortcut |
+| 11 | Steer | Steer the current turn | Unavailable |
+| 12 | Mic | Hold for dictation, release to stop | Toggle voice mute |
+| 13 | Submit | Submit the composer draft | Shortcut or Enter behavior |
+| 14 | Clock / Focus | Focus Codex | Focus Codex |
 
-Changing a shortcut affects behavior only; it does not change the icon shown
-on the D200.
+Changing a shortcut affects the local-only action. The D200 icon stays the same.
 
 ## Codex shortcut overrides
 
@@ -29,69 +28,62 @@ Codex Desktop stores shortcut overrides in:
 ~/.codex/keybindings.json
 ```
 
-The installer adds the Mic entry when it is missing and preserves an existing
-override. Merge any other entries into the existing JSON array:
+Setup adds missing bindings for Fast, Fork, and Mic. It skips commands that
+already have entries, including `"key": null`, and skips combinations already
+assigned to another command. To leave this file untouched, run
+`npm run setup -- --no-shortcuts`.
+
+Older installations may use `Command+Alt+M` for Mic. Current Codex builds
+assign that combination to `page.addComment`. If you see a conflict, edit
+the existing Mic entry to use an available combination. Setup preserves
+the old entry.
+
+| Action | Codex command | Local-only shortcut |
+| --- | --- | --- |
+| Fast | `composer.toggleFastMode` | Setup adds `Command+Alt+T` |
+| Fork | `forkThread` | Setup adds `Command+Alt+F` |
+| Mic | `realtimeVoice.toggleMicrophoneMute` | Setup adds `Command+Alt+Shift+M` |
+| Pin | `toggleThreadPin` | Defaults to `Command+Alt+P` |
+| New | `newTask` | Defaults to `Command+N` |
+| Submit | `composer.submit` | Defaults to the Desktop Enter behavior |
+
+For example, merge the following entry into the existing array to set the
+Mic shortcut. Replace the old Mic entry if it already exists.
 
 ```json
 [
   {
-    "command": "composer.toggleFastMode",
-    "key": "Command+Alt+T"
-  },
-  {
-    "command": "toggleThreadPin",
-    "key": "Command+Alt+P"
-  },
-  {
-    "command": "newTask",
-    "key": "Command+Shift+N"
-  },
-  {
-    "command": "forkThread",
-    "key": "Command+Alt+F"
-  },
-  {
     "command": "realtimeVoice.toggleMicrophoneMute",
-    "key": "Command+Alt+M"
-  },
-  {
-    "command": "composer.submit",
-    "key": "Command+Enter"
+    "key": "Command+Alt+Shift+M"
   }
 ]
 ```
 
-| D200 action | Codex command | Fallback |
-| --- | --- | --- |
-| Fast | `composer.toggleFastMode` | `Command+Alt+T` |
-| Pin | `toggleThreadPin` | `Command+Alt+P` |
-| New | `newTask` | `Command+N` |
-| Fork | `forkThread` | `Command+Alt+F` |
-| Mic | `realtimeVoice.toggleMicrophoneMute` | `Command+Alt+M` |
-| Submit | `composer.submit` | Derived from Enter behavior |
+The AppleScript translator supports these shortcuts.
 
-The AppleScript translator supports:
-
-- modifiers: `Command`, `Cmd`, `CmdOrCtrl`, `Alt`, `Option`, `Ctrl`,
-  `Control`, and `Shift`;
-- main keys: one character, `Enter`, or `Return`;
-- combinations such as `Command+Alt+T`, `Command+Shift+N`, and
-  `Command+Enter`.
+- Use `Command`, `Cmd`, `CmdOrCtrl`, `Alt`, `Option`, `Ctrl`, `Control`, or `Shift` as modifiers.
+- Use a single character, `Enter`, or `Return` as the main key.
+- Examples include `Command+Alt+T`, `Command+Shift+N`, and `Command+Enter`.
 
 Arrow keys, function keys, multi-character main keys, and unknown modifiers
-are rejected. An invalid override falls back to the action's default.
+are rejected. Fast, Fork, and Mic require a valid binding. Pin, New, and
+Submit can use the defaults above. Explicitly disabled commands and
+conflicting shortcuts are skipped.
 
-The file is read for every action, so restarting openCodexMicro is normally
-not required. Test the shortcut in Codex Desktop before testing the physical
-key.
+The driver reads the file on each local shortcut press. Test the shortcut
+in Codex Desktop before testing the physical key.
 
 ## Bridge actions, Submit, and Steer
 
-When the adapter's current source is Bridge, Fast, Fork, Submit, and Mic use
-Codex Micro HID events. Pin and New use the matching renderer controls because
-the Micro protocol has no dedicated fixed Pin or New slot. All physical
-press/release phases reach the Bridge; one-shot renderer controls execute only
-on key down.
+Desktop build 26.1209.32027 exposes six Micro task slots. The D200 shows the first
+five, keeps empty positions, and follows the configured task source. A task
+press sends the displayed thread ID through `navigate-to-route` with
+`threadSelection`, so Codex can resolve the project and host.
+
+On current builds, Fast, Fork, Pin, New, Submit, and Steer each invoke a
+desktop command once on key down. Mic starts composer dictation on key down
+and stops it on release. Older renderers retain their Micro event and
+control paths.
 
 Bridge actions deliberately do not fall back to AppleScript after a failed or
 timed-out HTTP response. The action may already have executed before the
@@ -99,7 +91,7 @@ response was lost, and replaying New, Fork, Submit, or a toggle would duplicate
 or reverse the user's command. Configured shortcuts are used only after the
 state adapter has switched to local-only mode.
 
-Submit follows the Desktop section in:
+In local-only mode, Submit follows the Desktop section of this file.
 
 ```text
 ~/.codex/config.toml
@@ -126,19 +118,9 @@ Supported `composerEnterBehavior` values are `enter`, `cmdIfMultiline`, and
 override, Submit uses `Enter` when `composerEnterBehavior` is `enter`, and
 `Command+Enter` otherwise.
 
-In Bridge mode, Steer focuses the visible composer and invokes Codex's actual
-React **Steer** action. This keeps Codex's internal local/remote host routing
-and avoids the unreliable application-level focus used by older versions.
-It intentionally does not fall back to an Enter shortcut: on current Codex
-versions that can submit or queue the draft instead of steering it. Launch
-Codex through `Codex Bridge.app` to use the physical Steer key.
-
-When Codex is running through `Codex Bridge.app`, Mic uses the official Codex
-Micro double-key HID slot (`ACT10_ACT11`, dispatched through physical
-`ACT10` down/up events). The configured `realtimeVoice.toggleMicrophoneMute`
-shortcut remains the fallback after the adapter enters local-only mode.
-
-Shortcut settings are read when a key is pressed and do not require a restart.
+Steer invokes the `composer.steer` command on current Bridge builds. It
+requires a running task with Steer available. It has no shortcut fallback
+because Enter can submit or queue the draft.
 
 ## Physical key layout
 
@@ -229,15 +211,9 @@ The installer preserves every valid JSON theme, including themes created by
 older releases. Invalid themes are backed up before a clean template is
 created.
 
-The theme is loaded when the driver starts. To force a new display profile,
-move the old display digest aside and restart the driver:
+Restart the driver after editing the theme. A new HID session uploads a
+complete current profile.
 
 ```bash
-app_root="$HOME/Library/Application Support/openCodexMicro"
-if [[ -f "$app_root/d200-profile-cache.json" ]]; then
-  mv "$app_root/d200-profile-cache.json" "$app_root/d200-profile-cache.json.bak"
-fi
 launchctl kickstart -k "gui/$(id -u)/io.opencodexmicro.d200"
 ```
-
-Delete the backup after confirming the new theme works.

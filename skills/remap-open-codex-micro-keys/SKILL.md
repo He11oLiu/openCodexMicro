@@ -60,8 +60,8 @@ layout tests before editing.
 5. Remind the user that simulated shortcuts require Accessibility and
    `System Events` Automation permission.
 
-Preserve automatic state/navigation selection: renderer Micro store and event
-bus when Codex was launched through `Codex Bridge.app`, local-only native
-fallback otherwise. Keep Mic as `ACT10` down/up and Steer as the renderer's
-real Steer action; current Codex treats `ACT10_ACT11` as one Mic slot and does
-not expose `ACT11` as an independent action.
+Keep automatic selection between the renderer Bridge and local-only
+fallback. Preserve empty positions in the first five Micro slots. Keep
+Mic press and release separate for dictation on current builds and
+`ACT10` on legacy builds. Steer requires the renderer's real Steer action.
+Never substitute an Enter shortcut or replay a failed Bridge action.

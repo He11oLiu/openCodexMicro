@@ -12,12 +12,12 @@ openCodexMicro 为 Codex Desktop 提供一块专用硬件控制面板：直接�
 
 | 功能 | 行为 |
 | --- | --- |
-| 五个实时任务键 | 合并本机与 Codex 管理的 SSH 任务，按 Most Recent 排序并显示空闲、运行、完成、等待输入/审批或错误 |
+| 五个实时任务键 | 跟随 Codex Micro 的任务来源，支持本机和 Codex 管理的 SSH 任务，显示空闲、运行、完成、等待输入或审批、错误等状态 |
 | 一键切换任务 | 打开实体按键当前显示的准确任务 |
 | Codex 常用控制 | Fast、Pin、New、Fork、Steer、Mic 和 Submit |
 | Usage 显示 | 展示 OpenAI 当前周窗口的剩余额度，不预测未来周期 |
 | 时钟与 Focus | 保留 D200 固件时钟，按下可聚焦 Codex |
-| Renderer 原生集成 | 直接使用 Codex Micro store 的本机/SSH 排序、状态、选中态和路由 |
+| Renderer 原生集成 | 直接读取 Codex 的任务顺序、状态和选中项，由 Codex 解析对应项目和主机 |
 | 响应式显示 | 只传输发生变化的键，并始终优先处理实体输入 |
 | HID 恢复 | 每次 daemon 启动或 D200 重连都把 framebuffer 视为未知，完整上传当前 profile 后再提交新的按键映射 |
 
@@ -44,38 +44,39 @@ npm install
 npm run setup
 ```
 
-安装器会创建独立 Python 环境、安装 `hidapi` 和 Pillow、注册 D200 与 bridge
-sidecar 两个用户级 LaunchAgent，并把 **Codex Bridge.app** 安装到
-`~/Applications`。已有 CodexKeyboard 安装会自动迁移；旧的自定义主题会先复制，再清理旧运行目录。
+安装器会创建独立 Python 环境、安装 `hidapi` 和 Pillow、注册 D200 与 Bridge
+两个用户级 LaunchAgent，并把 **Codex Bridge.app** 安装到 `~/Applications`。
+安装器会自动迁移旧版 CodexKeyboard，保留自定义主题。
 
-要使用最快的直接跳转，先完全退出 Codex，再双击
-`~/Applications/Codex Bridge.app`。它会给真实 Codex 可执行文件增加仅绑定
-回环地址的 CDP 参数。任务键随后复用 Codex 官方 Micro event bus，包括 Codex
-保存的 SSH host/project 路由；官方 Micro 设置页会显示模拟设备已连接。Steer
-直接触发 Codex composer 的真实操作，不再模拟 Enter 组合键；Fast、Fork、
-Submit 和 Mic 发送官方 Micro 事件，Pin 和 New 调用对应的 renderer 控件。
-Bridge 模式中若 HTTP 响应不确定，不会再用 AppleScript 重放动作。
+默认会为本机模式补齐 Fast、Fork 和 Mic 缺失的快捷键。已有自定义、明确禁用的命令
+和已占用的组合键都会保留。要跳过快捷键设置，可运行
+`npm run setup -- --no-shortcuts`。加上 `--no-start` 可让两个服务保持停止状态。
 
-Bridge 每 500ms 更新一次 renderer 状态缓存。大多数快照直接读取缓存的 Micro
-store 引用；source 缓存达到两秒，或 root/store/slot 结构失效时，会通过定向的
-Micro assets 和 React Fiber tree 重新发现。首次发现会复用 enable 阶段缓存的
-Micro bus，不再导入全部 renderer assets。这样既限制状态过期时间，也会保留
-`client-new-thread:<uuid>` 临时任务，直到 Codex 将它晋升为正式 UUID。
+## 连接 Codex
 
-如果 Codex 是普通方式启动，openCodexMicro 会自动启用 local-only 的
-app-server/rollout 回退，只显示本机任务；默认不再建立 SSH 连接或读取远端
-SQLite。旧的本机/SSH monitor 仅通过 `--native-state` 显式诊断模式保留。
+先完全退出桌面应用，再打开 **Codex Bridge.app**。启动器会根据应用标识找到
+Codex，包括名称为 ChatGPT.app 的版本，并启用仅绑定回环地址的调试端口。
 
-Bridge 不可用并进入 local-only 模式后，这些功能键才使用 Codex 配置的快捷键。
-Mic 对应 `realtimeVoice.toggleMicrophoneMute`；安装器会在缺失时补充
-`Command+Alt+M`，已有用户自定义不会被覆盖。Steer 不做快捷键回退，因为
-Enter 组合键可能变成普通发送或排队。
+Bridge 每 500 毫秒读取一次 Codex Micro 的六个任务槽位。D200 显示前五个，
+保留空位，顺序由 Codex 的任务来源设置决定，默认为 Most Recent。
+按键会打开当前显示的任务，也支持 `client-new-thread:<uuid>` 临时任务。
+在桌面版 26.1209.32027 中，Micro 设置页可能显示未检测到设备。可访问
+`http://127.0.0.1:17373/health`，确认 `codexConnected` 为 `true`。
+
+Fast、Fork、Pin、New、Submit 和 Steer 每次按下只触发一次 Codex 命令。
+按住 Mic 开始听写，松开停止。Bridge 请求超时后，驱动不会重复发送动作。
+
+直接打开桌面应用时，D200 显示本机任务，功能键使用 Codex 快捷键。此时 Mic
+切换语音静音，Steer 需要通过 Bridge 使用，以免 Enter 组合键误发或排队。
+启动时连不上 Bridge 会立即进入本机模式。已连接后断线则等待五秒再切换。
+只有显式运行 `--native-state` 诊断才会启动旧版 SSH 监视器。
 
 权限、日志、诊断、更新、迁移和卸载方法见 [安装与运行](docs/setup-and-operations.md)。
 
 ## 配置
 
-openCodexMicro 直接跟随 Codex Desktop 的快捷键，不维护第二套快捷键系统。
+本机模式直接使用 Codex Desktop 的快捷键。升级后如果按 Mic 打开了页面评论，
+请将原来的 `Command+Alt+M` 改为未占用的组合键，例如 `Command+Alt+Shift+M`。
 
 快捷键覆盖：
 

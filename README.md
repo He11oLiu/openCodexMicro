@@ -17,12 +17,12 @@ you use most under your fingertips.
 
 | Feature | Behavior |
 | --- | --- |
-| Five live task keys | Merge local and Codex-managed SSH tasks in Most Recent order, with idle, thinking, complete, input/approval, or error |
+| Five live task keys | Follow the Codex Micro task source, including local and Codex-managed SSH tasks, with idle, thinking, complete, input/approval, or error states |
 | Instant task switching | Opens the exact task shown on the physical key |
 | Codex controls | Fast, Pin, New, Fork, Steer, Mic, and Submit |
 | Usage at a glance | Shows the current weekly allowance remaining, without predicting a future period |
 | Clock and Focus | Keeps the D200 firmware clock and uses it as a Codex focus key |
-| Renderer-native integration | Uses Codex's own Micro store for local/SSH ordering, status, selection, and routing |
+| Renderer-native integration | Reads Codex's own task order, status, and selection and lets Codex route each task to its project and host |
 | Responsive display | Sends only changed keys and keeps input ahead of display transfers |
 | HID recovery | Treats every daemon start or USB reconnect as an unknown framebuffer and sends one complete current profile before committing a new key mapping |
 
@@ -49,47 +49,47 @@ npm install
 npm run setup
 ```
 
-The installer creates an isolated Python environment, installs `hidapi` and
-Pillow, registers the D200 and bridge sidecar LaunchAgents, and installs
-`Codex Bridge.app` in `~/Applications`. Existing CodexKeyboard installations are migrated
-automatically; a legacy custom theme is copied before the old runtime is
-removed.
+Setup installs the D200 driver, an isolated Python environment with `hidapi`
+and Pillow, two user LaunchAgents, and `~/Applications/Codex Bridge.app`.
+It migrates legacy CodexKeyboard installations and preserves custom themes.
 
-For fast direct switching, quit Codex and double-click **Codex Bridge.app**.
-It starts the real Codex executable with a loopback-only CDP endpoint. Task
-keys then use Codex's own Micro event bus, including its saved SSH
-host/project routing. The official Micro page reports the emulated device as
-connected. Steer invokes Codex's real composer action instead of synthesizing
-an Enter shortcut. Fast, Fork, Submit, and Mic use Codex Micro events; Pin and
-New invoke the matching renderer controls. When Bridge mode is active these
-actions never replay through AppleScript after an uncertain HTTP response.
+Setup also adds missing Fast, Fork, and Mic shortcuts for local-only mode if
+the keys are free. It preserves custom bindings and disabled commands. To
+leave shortcuts untouched, use `npm run setup -- --no-shortcuts`. Add
+`--no-start` to leave both services stopped.
 
-The Bridge refreshes its cached renderer snapshot every 500ms. Most snapshots
-read cached Micro store references. A source that is two seconds old, or whose
-root/store/slot shape is invalid, is discarded and rediscovered through the
-targeted Micro assets and React Fiber tree. Initial discovery reuses the Micro
-bus cached during enablement instead of importing every renderer asset. This
-bounds stale agent state while preserving temporary `client-new-thread:<uuid>`
-tasks until Codex promotes them to formal thread UUIDs.
+## Connect to Codex
 
-If Codex was launched normally, openCodexMicro automatically starts a
-local-only app-server/rollout fallback and shows only local tasks. It does not
-open SSH sessions or read remote SQLite by default. `--native-state` retains
-the older local/SSH monitor as an explicit diagnostic mode.
+Quit the desktop app, then open **Codex Bridge.app**. The launcher finds
+Codex by bundle ID, including installations named ChatGPT.app, and starts it
+with a loopback-only debugging endpoint.
 
-When Bridge mode is unavailable, Mic falls back to the configured
-`realtimeVoice.toggleMicrophoneMute` shortcut. The installer adds
-`Command+Alt+M` only when that command has no binding; an existing user
-override is preserved. Steer deliberately has no shortcut fallback because
-Enter variants can submit or queue instead of steering.
+Bridge reads six Codex Micro task slots every 500 ms and shows the first five.
+The keys follow the configured source (Most Recent by default) and preserve
+empty slots. Pressing a key opens the exact conversation shown, including
+temporary `client-new-thread:<uuid>` tasks. On desktop build 26.1209.32027,
+the Micro settings page may show no hardware attached. Open
+`http://127.0.0.1:17373/health` and check that `codexConnected` is `true`.
+
+Fast, Fork, Pin, New, Submit, and Steer invoke Codex commands once per
+press. Hold Mic to dictate and release it to stop. If a Bridge request times
+out, the driver avoids sending the action twice.
+
+Opening Codex normally gives you local tasks and shortcut controls. Mic
+toggles voice mute in this mode. Steer requires Bridge because Enter can
+submit or queue a draft. The driver starts local mode immediately if Bridge
+is unavailable at startup and waits five seconds after losing an active
+connection. Only the explicit `--native-state` diagnostic can start the
+legacy SSH monitor.
 
 See [Setup and operations](docs/setup-and-operations.md) for permissions,
 logs, diagnostics, updates, migration, and uninstall instructions.
 
 ## Configure
 
-openCodexMicro follows Codex Desktop's own shortcuts instead of maintaining a
-second shortcut system.
+Local-only mode follows Codex Desktop's own shortcuts. If Mic opens a page
+comment after an upgrade, change its old `Command+Alt+M` binding to an
+unused combination such as `Command+Alt+Shift+M`.
 
 Shortcut overrides:
 
