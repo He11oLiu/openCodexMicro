@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import WebSocket from "ws";
-import { localThreadKey } from "./thread-key.mjs";
+import { localThreadKey, validateThreadId } from "./thread-key.mjs";
+import { discoverSignalBridge, dispatchSignalAction, loadSignalBridge } from "./renderer.mjs";
 
 const execFileAsync = promisify(execFile);
 const USAGE_REFRESH_MS = Math.max(
@@ -41,7 +42,8 @@ export function isSlotSourceFresh(
   refreshMs = 2000
 ) {
   return Boolean(
-    source && source.root === root && source.node?.store &&
+    source && source.root === root &&
+    (source.signal ? !source.node?.graph?.disposed : source.node?.store) &&
     Number.isFinite(source.discoveredAt) &&
     now - source.discoveredAt >= 0 &&
     now - source.discoveredAt < refreshMs
@@ -56,9 +58,9 @@ export function readCachedSlotSource(
 ) {
   if (!isSlotSourceFresh(source, root, now, refreshMs)) return null;
   try {
-    const slots = source.node.store.get(
-      source.resolver.resolve(source.node, source.contextMap)
-    );
+    const slots = source.signal
+      ? source.signal.get()
+      : source.node.store.get(source.resolver.resolve(source.node, source.contextMap));
     if (!(
       Array.isArray(slots) && slots.length === 6 &&
       slots.every((slot, index) => slot?.id === index)
@@ -195,7 +197,16 @@ const MICRO_ACTION_KEYS = Object.freeze({
 });
 const RENDERER_ACTIONS = new Set(["pin", "new"]);
 
+const RELEASE_DICTATION = `(${dispatchSignalAction.toString()})(null, "mic", false)`;
 const ENABLE_EXPRESSION = `(async () => {
+  // New builds expose the Micro data model even without an attached device.
+  if ([...document.scripts].some((script) =>
+    script.type === "module" && /\\/assets\\/\\d+\\.[\\w-]+\\.js$/.test(script.src)
+  )) {
+    // A previous sidecar connection may have ended during a hold.
+    ${RELEASE_DICTATION};
+    return { ready: true };
+  }
   const gateName = "3207467860";
   const statsig = globalThis.__STATSIG__;
   const clients = [...new Set([statsig?.firstInstance, ...Object.values(statsig?.instances ?? {})].filter(Boolean))];
@@ -250,33 +261,45 @@ const SNAPSHOT_EXPRESSION = `(async () => {
   const readCachedSlotSource = ${readCachedSlotSource.toString()};
   const resolveSlotSnapshot = ${resolveSlotSnapshot.toString()};
   const resolveMicroBus = ${resolveMicroBus.toString()};
+  const discoverSignalBridge = ${discoverSignalBridge.toString()};
+  const loadSignalBridge = ${loadSignalBridge.toString()};
+  const bridgeKey = Symbol.for("codex-keyboard-signal-bridge");
   const discoverSource = async () => {
     const urls = [...new Set([
       ...[...document.querySelectorAll("link[href],script[src]")].map((el) => el.href || el.src),
       ...performance.getEntriesByType("resource").map((entry) => entry.name)
     ])].filter((url) => url.includes("/assets/") && url.endsWith(".js"));
     const slotSignalsUrl = urls.find((url) => url.includes("/assets/codex-micro-slot-signals-"));
-    if (!slotSignalsUrl) throw new Error("Codex Micro slot signals are not loaded");
-
-    const busKey = Symbol.for("codex-keyboard-micro-bus");
-    const bus = await resolveMicroBus({
-      cachedBus: globalThis[busKey],
-      urls,
-      importNamespace: (url) => import(url)
-    });
-    if (bus) {
-      globalThis[busKey] = bus;
-      if ((bus.handlers.get("codex-micro-hid-event")?.size ?? 0) === 0) {
-        (bus.dispatchHostMessage ?? bus.dispatchMessage).call(bus, ${JSON.stringify(DEVICE_STATE)});
+    let resolvers;
+    if (!slotSignalsUrl) {
+      const bridge = globalThis[bridgeKey] ??= await loadSignalBridge(
+        document.scripts, (url) => import(url), discoverSignalBridge
+      );
+      if (!bridge.bus?.handlers?.["navigate-to-route"]?.size || !bridge.dispatch) {
+        delete globalThis[bridgeKey];
+        throw new Error("Waiting for Codex thread navigation and commands");
       }
+      resolvers = bridge.resolvers;
+    } else {
+      const busKey = Symbol.for("codex-keyboard-micro-bus");
+      const bus = await resolveMicroBus({
+        cachedBus: globalThis[busKey],
+        urls,
+        importNamespace: (url) => import(url)
+      });
+      if (bus) {
+        globalThis[busKey] = bus;
+        if ((bus.handlers.get("codex-micro-hid-event")?.size ?? 0) === 0) {
+          (bus.dispatchHostMessage ?? bus.dispatchMessage).call(bus, ${JSON.stringify(DEVICE_STATE)});
+        }
+      }
+      const signals = await import(slotSignalsUrl);
+      resolvers = Object.values(signals).filter((candidate) =>
+        candidate && typeof candidate.resolve === "function" &&
+        typeof candidate.createSubscriberAtom === "function"
+      );
     }
-
-    const signals = await import(slotSignalsUrl);
-    const resolvers = Object.values(signals).filter((candidate) =>
-      candidate && typeof candidate === "object" &&
-      typeof candidate.resolve === "function" && typeof candidate.createSubscriberAtom === "function"
-    );
-    const queue = [root[reactKey]];
+    const queue = [root[reactKey].stateNode?.current ?? root[reactKey]];
     const seen = new Set();
     const queryClients = new Set();
     let found = null;
@@ -294,6 +317,22 @@ const SNAPSHOT_EXPRESSION = `(async () => {
           typeof value.getQueryData === "function"
         ) queryClients.add(value);
         if (sourceParts || !(value instanceof Map)) continue;
+        if (!slotSignalsUrl) {
+          for (const resolver of resolvers) {
+            const node = value.get(resolver.scope.id);
+            if (node?.token !== resolver.scope || node.graph?.disposed) continue;
+            try {
+              const signal = resolver.resolve(node, value);
+              const slots = signal.get();
+              if (!validSlots(slots)) continue;
+              if (node.queryClient?.getQueryCache) queryClients.add(node.queryClient);
+              found = slots;
+              sourceParts = { node, signal };
+              break;
+            } catch {}
+          }
+          continue;
+        }
         for (const node of value.values()) {
           if (!node?.store || typeof node.store.get !== "function") continue;
           for (const resolver of resolvers) {
@@ -311,7 +350,10 @@ const SNAPSHOT_EXPRESSION = `(async () => {
       }
       queue.push(fiber.child, fiber.sibling);
     }
-    if (!found || !sourceParts) throw new Error("Codex Micro slot store was not found");
+    if (!found || !sourceParts) {
+      delete globalThis[bridgeKey];
+      throw new Error("Codex Micro slot store was not found");
+    }
     return {
       slots: found,
       source: {
@@ -327,6 +369,11 @@ const SNAPSHOT_EXPRESSION = `(async () => {
     refreshMs: ${SLOT_SOURCE_REFRESH_MS},
     discover: discoverSource,
     invalidate: () => { delete globalThis[sourceKey]; }
+  }).catch((error) => {
+    // After a failed snapshot the adapter may switch to local-only and
+    // never deliver a physical key-up to this renderer.
+    ${RELEASE_DICTATION};
+    throw error;
   });
   const source = resolvedSource.source;
   const found = resolvedSource.slots;
@@ -381,36 +428,41 @@ const SNAPSHOT_EXPRESSION = `(async () => {
     usageAvailable: Boolean(usage),
     bridgeSnapshot: {
       source: cacheHit ? "cache" : "discovery",
+      renderer: source.signal ? "signals" : "legacy",
       durationMs: performance.now() - startedAt
     }
   };
 })()`;
 
-function selectMainTarget(targets) {
-  const pages = targets.filter((target) =>
-    target.type === "page" && target.webSocketDebuggerUrl && target.url?.startsWith("app://")
-  );
-  return pages.find((target) => {
-    try { return new URL(target.url).pathname === "/index.html" && !new URL(target.url).search; }
-    catch { return false; }
-  }) ?? pages.find((target) => !/avatar-overlay|composition-surface/i.test(target.url || ""));
+export function selectMainTarget(targets, port) {
+  const pages = targets.filter((target) => {
+    if (target.type !== "page" || /avatar-overlay|composition-surface/i.test(target.url)) return false;
+    try {
+      const page = new URL(target.url);
+      const socket = new URL(target.webSocketDebuggerUrl);
+      return page.protocol === "app:" && ["-", "codex"].includes(page.hostname) &&
+        page.pathname === "/index.html" && socket.origin === `ws://127.0.0.1:${port}`;
+    } catch { return false; }
+  });
+  return pages.find((target) => !new URL(target.url).search) ?? pages[0];
 }
 
 async function fetchJson(url, timeout = 1200) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(timeout) });
+  const response = await fetch(url, { signal: AbortSignal.timeout(timeout), redirect: "error" });
   if (!response.ok) throw new Error(`${url} returned HTTP ${response.status}`);
   return response.json();
 }
 
-async function discoverDebugPort() {
+async function discoverTarget() {
   const { stdout } = await execFileAsync("/bin/ps", ["-axo", "command="], { timeout: 4000 });
   for (const line of stdout.split("\n")) {
+    if (!/\/(?:ChatGPT|Codex)\.app\/Contents\/MacOS\/(?:ChatGPT|Codex)\s/.test(line)) continue;
     if (!line.includes("--remote-debugging-address=127.0.0.1")) continue;
     const port = Number(line.match(/--remote-debugging-port(?:=|\s+)(\d+)/)?.[1]);
     if (!Number.isInteger(port)) continue;
     try {
-      await fetchJson(`http://127.0.0.1:${port}/json/version`, 500);
-      return port;
+      const target = selectMainTarget(await fetchJson(`http://127.0.0.1:${port}/json/list`), port);
+      if (target) return target;
     } catch {}
   }
   throw new Error("Codex is not running with the local debug bridge");
@@ -418,24 +470,36 @@ async function discoverDebugPort() {
 
 export class CodexCdpClient {
   socket = null;
+  connecting = null;
   nextId = 0;
   pending = new Map();
   lastSnapshot = null;
 
   async connect() {
+    if (this.connecting) return this.connecting;
     if (this.socket?.readyState === WebSocket.OPEN) return;
-    const port = await discoverDebugPort();
-    const target = selectMainTarget(await fetchJson(`http://127.0.0.1:${port}/json/list`));
-    if (!target?.webSocketDebuggerUrl) throw new Error("Codex main renderer was not found");
-    const socket = new WebSocket(target.webSocketDebuggerUrl);
+    this.connecting = this.openRenderer();
+    try {
+      await this.connecting;
+    } catch (error) {
+      this.disconnect();
+      throw error;
+    } finally {
+      this.connecting = null;
+    }
+  }
+
+  async openRenderer() {
+    const target = await discoverTarget();
+    const socket = new WebSocket(target.webSocketDebuggerUrl, { handshakeTimeout: 3000 });
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("Timed out connecting to Codex")), 3000);
-      socket.once("open", () => { clearTimeout(timer); resolve(); });
+      socket.once("open", resolve);
       socket.once("error", reject);
     });
     socket.on("message", (raw) => this.handleMessage(String(raw)));
-    socket.on("close", () => this.disconnect());
-    socket.on("error", () => this.disconnect());
+    const onDisconnect = () => { if (this.socket === socket) this.disconnect(); };
+    socket.on("close", onDisconnect);
+    socket.on("error", onDisconnect);
     this.socket = socket;
     await this.evaluate(ENABLE_EXPRESSION);
   }
@@ -460,11 +524,14 @@ export class CodexCdpClient {
   }
 
   async clickThread(threadId, slot = 0) {
-    await this.connect();
+    if (!this.lastSnapshot) await this.snapshot();
     return this.clickThreadKey(localThreadKey(threadId), slot);
   }
 
   async clickThreadKey(threadKey, slot) {
+    if (this.lastSnapshot?.bridgeSnapshot?.renderer === "signals") {
+      return this.signalAction("thread", true, validateThreadId(threadKey));
+    }
     // Use the same native HID path as Codex Micro. The DOM click introduced
     // perceptible navigation scheduling; it is now only a non-blocking fallback.
     try {
@@ -494,13 +561,24 @@ export class CodexCdpClient {
   }
 
   async dispatchNamedAction(action, pressed) {
-    const key = MICRO_ACTION_KEYS[action];
-    if (key) return this.dispatchAction(key, pressed ? 1 : 0);
-    if (!RENDERER_ACTIONS.has(action)) {
+    if (!Object.hasOwn(MICRO_ACTION_KEYS, action) && !RENDERER_ACTIONS.has(action)) {
       throw new Error(`Unsupported Codex bridge action: ${action}`);
     }
+    if (!this.lastSnapshot) await this.snapshot();
+    if (this.lastSnapshot?.bridgeSnapshot?.renderer === "signals") {
+      return this.signalAction(action, pressed);
+    }
+    const key = MICRO_ACTION_KEYS[action];
+    if (key) return this.dispatchAction(key, pressed ? 1 : 0);
     if (!pressed) return true;
     return this.dispatchRendererAction(action);
+  }
+
+  async signalAction(action, pressed, threadId = null) {
+    return this.evaluate(`(${dispatchSignalAction.toString()})(
+      globalThis[Symbol.for("codex-keyboard-signal-bridge")],
+      ${JSON.stringify(action)}, ${Boolean(pressed)}, ${JSON.stringify(threadId)}
+    )`);
   }
 
   async dispatchRendererAction(action) {
@@ -537,6 +615,10 @@ export class CodexCdpClient {
   }
 
   async dispatchComposerSteer() {
+    if (!this.lastSnapshot) await this.snapshot();
+    if (this.lastSnapshot?.bridgeSnapshot?.renderer === "signals") {
+      return this.signalAction("steer", true);
+    }
     await this.connect();
     const clicked = await this.evaluate(`(() => {
       const editor = [...document.querySelectorAll('[contenteditable="true"][role="textbox"]')]
@@ -567,44 +649,15 @@ export class CodexCdpClient {
   async dispatchMicroMessage(message, requiredHandler) {
     return this.evaluate(`(async () => {
       const cacheKey = Symbol.for("codex-keyboard-micro-bus");
-      const isMicroBus = (candidate) =>
-        candidate && candidate.handlers instanceof Map &&
-        (
-          candidate.handlers.has(${JSON.stringify(requiredHandler)}) ||
-          [...candidate.handlers.keys()].some((key) => String(key).startsWith("codex-micro-"))
-        ) &&
-        (
-          typeof candidate.dispatchHostMessage === "function" ||
-          typeof candidate.dispatchMessage === "function"
-        );
-      let bus = globalThis[cacheKey];
-      if (!isMicroBus(bus)) {
-        const urls = [...new Set([
-          ...[...document.querySelectorAll("link[href],script[src]")].map((element) => element.href || element.src),
-          ...performance.getEntriesByType("resource").map((entry) => entry.name)
-        ])]
-          .filter((url) => url.includes("/assets/") && url.endsWith(".js"));
-        bus = null;
-        for (const url of urls) {
-          try {
-            const namespace = await import(url);
-            bus = Object.values(namespace).find(isMicroBus);
-            if (bus) {
-              globalThis[cacheKey] = bus;
-              break;
-            }
-          } catch {}
-        }
-      }
-      if (!bus) throw new Error("Codex Micro event bus was not found");
+      const bus = globalThis[cacheKey];
+      if (!(bus?.handlers instanceof Map)) throw new Error("Codex Micro event bus is not ready");
       const dispatch = bus.dispatchHostMessage ?? bus.dispatchMessage;
       if ((bus.handlers.get(${JSON.stringify(requiredHandler)})?.size ?? 0) === 0) {
         dispatch.call(bus, ${JSON.stringify(DEVICE_STATE)});
       }
-      // Never put Micro handler discovery on the physical key hot path. The
-      // native event is dispatched immediately; clickAgent keeps a DOM
-      // activation fallback in the background in case Codex has not installed
-      // its handler yet.
+      if (!bus.handlers.get(${JSON.stringify(requiredHandler)})?.size) {
+        throw new Error("Codex Micro input handler is not ready");
+      }
       dispatch.call(bus, ${JSON.stringify(message)});
       return true;
     })()`);
@@ -667,6 +720,7 @@ export class CodexCdpClient {
   disconnect() {
     const socket = this.socket;
     this.socket = null;
+    this.lastSnapshot = null;
     if (socket?.readyState === WebSocket.OPEN) socket.close();
     for (const { reject, timer } of this.pending.values()) {
       clearTimeout(timer);

@@ -402,6 +402,7 @@ test("decodes one URL path segment and rejects arbitrary ids", () => {
 
 test("named Micro actions preserve press and release phases", async () => {
   const client = new CodexCdpClient();
+  client.lastSnapshot = { bridgeSnapshot: { renderer: "legacy" } };
   const calls = [];
   client.dispatchAction = async (...args) => calls.push(args);
 
@@ -418,6 +419,7 @@ test("named Micro actions preserve press and release phases", async () => {
 
 test("renderer actions execute once on key down", async () => {
   const client = new CodexCdpClient();
+  client.lastSnapshot = { bridgeSnapshot: { renderer: "legacy" } };
   const calls = [];
   client.dispatchRendererAction = async (action) => calls.push(action);
 
