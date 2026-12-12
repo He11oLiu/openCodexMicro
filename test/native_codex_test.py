@@ -5,6 +5,7 @@ import os
 import queue
 import select
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -15,6 +16,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).parents[1] / "standalone"))
 
 from native_codex import (
+    CODEX_BINARY_CANDIDATES,
     CodexStateAdapter,
     NativeCodex,
     RolloutTail,
@@ -23,6 +25,8 @@ from native_codex import (
     configured_shortcuts,
     dispatch_bridge_action,
     dispatch_bridge_thread,
+    dispatch_desktop_action,
+    find_codex_binary,
     remote_hosts_from_state,
     shortcut_script,
     usage_windows,
@@ -30,6 +34,54 @@ from native_codex import (
 
 
 class NativeCodexTests(unittest.TestCase):
+    def test_bundled_cli_precedes_path_and_survives_monitor_restarts(self):
+        entry = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
+        self.assertIn(entry, CODEX_BINARY_CANDIDATES)
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch(
+                "native_codex.Path.is_file", autospec=True,
+                side_effect=lambda path: path == entry,
+            ),
+            patch("native_codex.os.access", return_value=True),
+            patch("native_codex.shutil.which", return_value="/opt/homebrew/bin/codex") as which,
+        ):
+            self.assertEqual(find_codex_binary(), str(entry))
+            self.assertEqual(find_codex_binary(), str(entry))
+            os.environ["OPEN_CODEX_MICRO_CODEX_BIN"] = "/override/codex"
+            self.assertEqual(find_codex_binary(), "/override/codex")
+            which.assert_not_called()
+
+    def test_unavailable_bundle_falls_back_only_to_an_installed_cli(self):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("native_codex.os.access", return_value=False),
+            patch("native_codex.shutil.which", side_effect=["/bin/codex", None]),
+        ):
+            self.assertEqual(find_codex_binary(), "/bin/codex")
+            with self.assertRaisesRegex(FileNotFoundError, "OPEN_CODEX_MICRO_CODEX_BIN"):
+                find_codex_binary()
+
+    def test_empty_bridge_slots_preserve_displayed_index_and_usage_pending(self):
+        adapter = CodexStateAdapter(start=False)
+        fallback = Mock()
+        fallback.snapshot.return_value = {"connected": True, "usagePending": True}
+        payload = {"connected": True, "slots": [None, {}, {"threadKey": "target"}]}
+        with (
+            patch("native_codex.fetch_bridge_state", return_value=payload),
+            patch("native_codex.NativeCodex", return_value=fallback),
+            patch("native_codex.dispatch_bridge_thread") as dispatch,
+        ):
+            adapter._poll_once()
+            state = adapter.snapshot()
+            self.assertEqual(state["slots"][:2], [{}, {}])
+            self.assertTrue(state["usagePending"])
+            adapter.open_thread("target")
+            self.assertEqual(dispatch.call_args.args, ("target", 2))
+            fallback.snapshot.return_value["usagePending"] = False
+            adapter._poll_once()
+            self.assertFalse(adapter.snapshot()["usagePending"])
+
     def test_bridge_state_is_authoritative_and_preserves_temporary_keys(self):
         adapter = CodexStateAdapter(start=False)
         temporary = "local:client-new-thread:f6805b8a-332a-43a0-a118-52d3e59542f6"
@@ -294,7 +346,7 @@ class NativeCodexTests(unittest.TestCase):
         self.assertEqual(state["usage"], {"windows": []})
         adapter.close()
 
-    def test_bridge_failure_uses_local_only_native_fallback(self):
+    def test_cold_start_without_bridge_immediately_uses_local_only_native_fallback(self):
         fallback = Mock()
         fallback.snapshot.return_value = {
             "connected": True,
@@ -304,9 +356,6 @@ class NativeCodexTests(unittest.TestCase):
             "error": None,
         }
         adapter = CodexStateAdapter(start=False)
-        adapter._bridge_failure_since = (
-            time.monotonic() - adapter.FALLBACK_AFTER_SECONDS
-        )
         with patch(
             "native_codex.fetch_bridge_state",
             side_effect=URLError("offline"),
@@ -319,15 +368,21 @@ class NativeCodexTests(unittest.TestCase):
 
     def test_transient_bridge_failures_do_not_publish_local_fallback(self):
         adapter = CodexStateAdapter(start=False)
-        adapter._state["source"] = "bridge"
+        adapter._state = adapter._bridge_frame({"slots": [{"threadKey": "previous"}]})
         with patch(
             "native_codex.fetch_bridge_state",
             side_effect=URLError("renderer reloading"),
         ), patch("native_codex.NativeCodex") as native:
             for _ in range(8):
                 adapter._poll_once()
-        self.assertEqual(adapter.snapshot()["source"], "bridge")
-        native.assert_not_called()
+            self.assertEqual(adapter.snapshot()["source"], "bridge")
+            self.assertEqual(adapter.snapshot()["slots"][0]["threadKey"], "previous")
+            native.assert_not_called()
+            adapter._bridge_failure_since -= adapter.FALLBACK_AFTER_SECONDS
+            native.return_value.snapshot.return_value = {"connected": True, "slots": []}
+            adapter._poll_once()
+            self.assertEqual(adapter.snapshot()["source"], "native-local")
+            native.assert_called_once_with(enable_remote=False)
 
     def test_bridge_recovery_closes_native_fallback(self):
         fallback = Mock()
@@ -377,6 +432,7 @@ class NativeCodexTests(unittest.TestCase):
     def test_local_fallback_navigation_skips_known_unavailable_bridge(self):
         adapter = CodexStateAdapter(start=False)
         adapter._state["source"] = "native-local"
+        adapter._fallback = Mock()
         thread_id = "f6805b8a-332a-43a0-a118-52d3e59542f6"
         with patch("native_codex.dispatch_bridge_thread") as bridge, patch(
             "native_codex.subprocess.Popen"
@@ -387,6 +443,18 @@ class NativeCodexTests(unittest.TestCase):
             deep_link.call_args.args[0],
             ["/usr/bin/open", f"codex://threads/{thread_id}"],
         )
+        adapter._fallback._mark_thread_opened.assert_called_once_with(thread_id, "local")
+
+    def test_local_fallback_does_not_open_stale_renderer_or_remote_slot(self):
+        adapter = CodexStateAdapter(start=False)
+        adapter._state["source"] = "native-local"
+        with (
+            patch("native_codex.subprocess.Popen") as deep_link,
+            patch("sys.stderr", io.StringIO()),
+        ):
+            for host in ("renderer", "remote-ssh-discovered:example"):
+                adapter.open_thread("f6805b8a-332a-43a0-a118-52d3e59542f6", host_id=host)
+        deep_link.assert_not_called()
 
     def test_native_remote_monitoring_is_explicit(self):
         self.assertFalse(NativeCodex(start=False)._enable_remote)
@@ -573,6 +641,51 @@ class NativeCodexTests(unittest.TestCase):
     def test_rejects_unknown_shortcut_modifiers_instead_of_dropping_them(self):
         with self.assertRaisesRegex(ValueError, "Hyper"):
             shortcut_script("Command+Hyper+T")
+
+    def test_unbound_or_conflicting_commands_do_not_dispatch_guessed_keys(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("native_codex.subprocess.Popen") as send,
+            patch("sys.stderr", new_callable=io.StringIO) as warnings,
+            patch("native_codex.KEYBINDINGS_PATH", Path(directory) / "keybindings.json") as path,
+        ):
+            for action, command in (
+                ("fast", "composer.toggleFastMode"),
+                ("fork", "forkThread"),
+                ("mic", "realtimeVoice.toggleMicrophoneMute"),
+            ):
+                for bindings in (
+                    [],
+                    [{"command": command, "key": "Command++T"}],
+                    [{"command": command, "key": "Hyper+T"}],
+                    [
+                        {"command": command, "key": "Command+T"},
+                        {"command": command, "key": None},
+                    ],
+                    [
+                        {"command": command, "key": "Command+Alt+T"},
+                        {"command": "other", "key": "Option+Cmd+T"},
+                    ],
+                ):
+                    path.write_text(json.dumps(bindings))
+                    dispatch_desktop_action(action)
+                self.assertIn(command, warnings.getvalue())
+            path.write_text(json.dumps([
+                {"command": "other", "key": "CommandOrControl+N"},
+                {"command": "toggleThreadPin", "key": None},
+            ]))
+            dispatch_desktop_action("new")
+            dispatch_desktop_action("pin")
+            send.assert_not_called()
+            path.write_text(json.dumps([{
+                "command": "realtimeVoice.toggleMicrophoneMute",
+                "key": "Command+Shift+J",
+            }]))
+            dispatch_desktop_action("mic")
+            self.assertIn(
+                'keystroke "j" using {command down, shift down}',
+                send.call_args.args[0][-1],
+            )
 
     def test_rollout_tail_tracks_incremental_task_lifecycle(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -767,6 +880,28 @@ class NativeCodexTests(unittest.TestCase):
             finally:
                 watcher.close()
 
+    def test_empty_inventory_watches_first_session_and_closes_only_once(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"CODEX_HOME": directory}
+        ):
+            today = Path(directory) / "sessions" / time.strftime("%Y/%m/%d")
+            today.mkdir(parents=True)
+            created = threading.Event()
+            watcher = RolloutWatcher(
+                lambda path, is_dir, _: (
+                    created.set() if is_dir and path == today.resolve() else None
+                )
+            )
+            try:
+                watcher.configure([])
+                (today / "rollout-first.jsonl").touch()
+                self.assertTrue(created.wait(2))
+            finally:
+                watcher.close()
+            with patch("native_codex.os.close") as close_fd:
+                watcher.close()
+                close_fd.assert_not_called()
+
     def test_rollout_watcher_reconfigures_incrementally(self):
         with tempfile.TemporaryDirectory() as directory:
             first = Path(directory) / "rollout-first.jsonl"
@@ -798,6 +933,86 @@ class NativeCodexTests(unittest.TestCase):
                 self.assertEqual(seen, {first.resolve(), second.resolve()})
             finally:
                 watcher.close()
+
+    def test_compressed_rollout_uses_read_receipt_and_rejoins_live_watches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout-existing.jsonl"
+            Path(f"{path}.zst").touch()
+            adapter = NativeCodex(start=False)
+            adapter._first_run = False
+            adapter._client = Mock()
+            adapter._client.request.return_value = {
+                "data": [{"id": "cold", "path": str(path), "recencyAt": 10}],
+                "readStates": {"cold": {"firstUnread": {"type": "threadStart"}}},
+            }
+            appended = threading.Event()
+            adapter._watcher = RolloutWatcher(
+                lambda current, is_dir, _flags: (
+                    appended.set() if not is_dir and current == path.resolve() else None
+                )
+            )
+            try:
+                adapter._refresh_inventory()
+                self.assertNotIn(str(path.resolve()), adapter._tails)
+                adapter._publish()
+                self.assertEqual(adapter.snapshot()["slots"][0]["status"], "complete")
+                message = {
+                    "method": "thread/readState/changed",
+                    "params": {"threadId": "cold", "readState": {"firstUnread": None}},
+                }
+                adapter._on_notification(message)
+                _, notification = adapter._events.get_nowait()
+                self.assertEqual(adapter._handle_notification(notification), (True, False))
+                adapter._publish()
+                self.assertEqual(adapter.snapshot()["slots"][0]["status"], "idle")
+
+                path.write_text(json.dumps({
+                    "type": "event_msg",
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "payload": {"type": "task_complete"},
+                }) + "\n")
+                adapter._discover_rollouts(path.parent)
+                self.assertEqual(adapter._threads[0]["recencyAt"], 10)
+                with path.open("a") as output:
+                    output.write(json.dumps({
+                        "type": "event_msg",
+                        "timestamp": "2026-01-02T00:00:00Z",
+                        "payload": {"type": "task_started"},
+                    }) + "\n")
+                self.assertTrue(appended.wait(2))
+                self.assertTrue(adapter._handle_filesystem(path, False, select.KQ_NOTE_WRITE)[0])
+                adapter._publish()
+                self.assertEqual(adapter.snapshot()["slots"][0]["status"], "thinking")
+            finally:
+                adapter.close()
+
+    def test_read_receipt_suppresses_old_completion_but_not_a_new_turn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout.jsonl"
+            path.write_text(json.dumps({
+                "type": "event_msg",
+                "timestamp": "2026-01-01T00:00:00.987Z",
+                "payload": {"type": "task_complete"},
+            }) + "\n")
+            adapter = NativeCodex(start=False)
+            adapter._first_run = False
+            adapter._client = Mock()
+            adapter._client.request.return_value = {
+                "data": [{"id": "old", "path": str(path), "updatedAt": 1767225600}],
+                "readStates": {"old": {"firstUnread": None}},
+            }
+            adapter._refresh_inventory()
+            adapter._publish()
+            self.assertEqual(adapter.snapshot()["slots"][0]["status"], "idle")
+            with path.open("a") as output:
+                output.write(json.dumps({
+                    "type": "event_msg",
+                    "timestamp": "2026-01-01T00:00:02Z",
+                    "payload": {"type": "task_complete"},
+                }) + "\n")
+            adapter._refresh_inventory()
+            adapter._publish()
+            self.assertEqual(adapter.snapshot()["slots"][0]["status"], "complete")
 
     def test_new_user_rollout_promotes_one_complete_logical_frame(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -972,6 +1187,7 @@ class NativeCodexTests(unittest.TestCase):
 
             with (
                 patch("native_codex.AppServerClient", Client),
+                patch("native_codex.find_codex_binary", return_value="/mock/codex"),
                 patch("native_codex.RolloutWatcher", Watcher),
                 patch.object(
                     NativeCodex,
@@ -990,7 +1206,10 @@ class NativeCodexTests(unittest.TestCase):
             ):
                 adapter = NativeCodex()
                 try:
-                    revision, _ = adapter.wait_for_change(0, timeout=1)
+                    revision, initial = adapter.wait_for_change(0, timeout=1)
+                    if initial.get("usagePending"):
+                        revision, initial = adapter.wait_for_change(revision, timeout=1)
+                    self.assertFalse(initial["usagePending"])
                     self.assertGreaterEqual(revision, 1)
                     baseline_revision = revision
                     new_path = root / (
@@ -1074,6 +1293,78 @@ class NativeCodexTests(unittest.TestCase):
         revision, state = adapter.wait_for_change(0, timeout=0)
         self.assertEqual(revision, 1)
         self.assertEqual(state["slots"][0]["status"], "input")
+
+    def test_disconnect_during_startup_releases_global_watcher(self):
+        adapter = NativeCodex(start=False)
+        with (
+            patch.object(adapter, "_sync_remote_hosts", side_effect=adapter.close),
+            patch("native_codex.GlobalStateWatcher") as watcher,
+            patch("native_codex.AppServerClient") as connect,
+        ):
+            adapter._run()
+        watcher.return_value.close.assert_called_once()
+        connect.assert_not_called()
+
+    def test_slow_or_failed_quota_request_does_not_block_live_slots(self):
+        gate = threading.Event()
+        client = Mock()
+        receipt_writers = []
+        unavailable_log = Mock()
+        unavailable_log.write.side_effect = OSError("log unavailable")
+
+        def request(method, params=None):
+            if method == "thread/list":
+                return {
+                    "data": [{"id": "task", "status": {"type": "idle"}}],
+                    "readStates": {"task": {"firstUnread": {"type": "threadStart"}}},
+                }
+            gate.wait(timeout=5)
+            raise RuntimeError("usage unavailable")
+
+        client.request.side_effect = request
+        with (
+            patch("native_codex.AppServerClient", return_value=client) as connect,
+            patch("native_codex.find_codex_binary", return_value="/mock/codex"),
+            patch("native_codex.RolloutWatcher"),
+            patch("native_codex.GlobalStateWatcher"),
+            patch.object(NativeCodex, "_load_seen", return_value={"other": 0}),
+            patch.object(
+                NativeCodex, "_save_seen",
+                side_effect=lambda: receipt_writers.append(threading.current_thread()),
+            ),
+            patch.object(NativeCodex, "_sync_remote_hosts", return_value=False),
+            patch("sys.stderr", unavailable_log),
+        ):
+            adapter = NativeCodex()
+            try:
+                revision, initial = adapter.wait_for_change(0, timeout=1)
+                self.assertTrue(initial["connected"])
+                self.assertTrue(initial["usagePending"])
+                self.assertEqual(initial["slots"][0]["status"], "complete")
+                adapter._mark_thread_opened("task", "local")
+                revision, opened = adapter.wait_for_change(revision, timeout=1)
+                self.assertEqual(opened["slots"][0]["status"], "idle")
+                self.assertEqual(receipt_writers, [adapter._monitor])
+                adapter._on_notification({
+                    "method": "thread/status/changed",
+                    "params": {
+                        "threadId": "task",
+                        "status": {"type": "active", "activeFlags": ["waitingOnApproval"]},
+                    },
+                })
+                revision, active = adapter.wait_for_change(revision, timeout=1)
+                self.assertEqual(active["slots"][0]["status"], "input")
+                gate.set()
+                _, finished = adapter.wait_for_change(revision, timeout=1)
+                self.assertFalse(finished["usagePending"])
+                unavailable_log.write.assert_called()
+                self.assertFalse(finished["usageAvailable"])
+                self.assertTrue(finished["connected"])
+                self.assertEqual(finished["slots"], active["slots"])
+                connect.assert_called_once()
+            finally:
+                gate.set()
+                adapter.close()
 
     def test_startup_rate_limit_notification_does_not_publish_second_frame(self):
         adapter = NativeCodex(start=False)
@@ -1418,6 +1709,15 @@ class NativeCodexTests(unittest.TestCase):
             }
         )
         self.assertEqual(result, [])
+
+    def test_usage_reads_only_the_codex_account_bucket(self):
+        response = {"rateLimitsByLimitId": {
+            "other": {"primary": {"usedPercent": 60, "windowDurationMins": 10080}},
+            "codex": {"primary": {"usedPercent": 20, "windowDurationMins": 10080}},
+        }}
+        self.assertEqual(usage_windows(response)[0]["remainingPercent"], 80)
+        del response["rateLimitsByLimitId"]["codex"]
+        self.assertEqual(usage_windows(response), [])
 
     def test_usage_rejects_percentages_outside_the_valid_range(self):
         result = usage_windows(

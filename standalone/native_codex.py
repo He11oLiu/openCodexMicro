@@ -3,9 +3,8 @@
 The adapter talks to the bundled Codex app-server for inventory and account
 usage, watches rollout JSONL with macOS kernel events for the Desktop task
 lifecycle, and uses the official ``codex://threads/<id>`` deep link for task
-switching.  An optional loopback-only Codex bridge uses the same internal
-Micro event bus as the official keyboard; native navigation remains available
-when Codex was launched normally.
+switching.  The optional loopback bridge reads the renderer Micro model and
+routes tasks through Codex. Normal launches use local navigation.
 """
 
 from __future__ import annotations
@@ -22,6 +21,7 @@ import re
 import resource
 import select
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -37,9 +37,11 @@ from urllib.request import (
 )
 
 
-CODEX_BINARY_CANDIDATES = (
-    Path("/Applications/Codex.app/Contents/Resources/codex"),
-    Path("/Applications/ChatGPT.app/Contents/Resources/codex"),
+CODEX_BINARY_CANDIDATES = tuple(
+    directory / app / "Contents/Resources" / entry
+    for entry in ("codex-cli/bin/codex", "codex")
+    for directory in (Path("/Applications"), Path.home() / "Applications")
+    for app in ("ChatGPT.app", "Codex.app")
 )
 APP_ROOT = (
     Path.home()
@@ -68,6 +70,8 @@ APP_SERVER_NOTIFICATION_METHODS = {
     "turn/started",
     "turn/completed",
     "thread/name/updated",
+    "thread/status/changed",
+    "thread/readState/changed",
     "thread/started",
     "thread/archived",
     "thread/deleted",
@@ -358,14 +362,15 @@ def composer_enter_behavior(config_path: Path | None = None) -> str:
 
 def shortcut_script(shortcut: str) -> str:
     """Translate a Codex Desktop shortcut string into a macOS key event."""
-    parts = [part.strip() for part in shortcut.split("+") if part.strip()]
-    if not parts:
-        raise ValueError("Empty Codex shortcut")
+    parts = [part.strip() for part in shortcut.split("+")]
+    if not all(parts):
+        raise ValueError("Empty key or modifier in Codex shortcut")
     key = parts[-1]
     modifier_names = {
         "command": "command down",
         "cmd": "command down",
         "cmdorctrl": "command down",
+        "commandorcontrol": "command down",
         "alt": "option down",
         "option": "option down",
         "ctrl": "control down",
@@ -380,10 +385,10 @@ def shortcut_script(shortcut: str) -> str:
             "Unsupported Codex shortcut modifier: "
             + ", ".join(unsupported_modifiers)
         )
+    requested = {modifier_names[part.lower()] for part in parts[:-1]}
     modifiers = [
-        modifier_names[part.lower()]
-        for part in parts[:-1]
-        if part.lower() in modifier_names
+        modifier for modifier in dict.fromkeys(modifier_names.values())
+        if modifier in requested
     ]
     if key.lower() in {"enter", "return"}:
         event = "key code 36"
@@ -400,7 +405,7 @@ def shortcut_script(shortcut: str) -> str:
 
 def configured_shortcuts(
     keybindings_path: Path | None = None,
-) -> dict[str, str]:
+) -> dict[str, str | None]:
     path = keybindings_path or KEYBINDINGS_PATH
     try:
         entries = json.loads(path.read_text())
@@ -412,23 +417,36 @@ def configured_shortcuts(
             continue
         command = entry.get("command")
         shortcut = entry.get("key")
-        if isinstance(command, str) and isinstance(shortcut, str):
-            result[command] = shortcut
+        if isinstance(command, str) and "key" in entry:
+            if isinstance(shortcut, str) or shortcut is None:
+                result[command] = shortcut
     return result
 
 
 def command_key_script(
     command: str,
-    fallback: str,
+    fallback: str | None,
     keybindings_path: Path | None = None,
-) -> str:
-    shortcut = configured_shortcuts(keybindings_path).get(command)
+) -> str | None:
+    bindings = configured_shortcuts(keybindings_path)
+    shortcut = bindings.get(command)
+    if command in bindings and shortcut is None:
+        return None  # Explicitly unbound in Desktop.
+    script = fallback
     if shortcut:
         try:
-            return shortcut_script(shortcut)
+            script = shortcut_script(shortcut)
         except ValueError:
             pass
-    return fallback
+    for other, binding in bindings.items():
+        if other == command or not binding:
+            continue
+        try:
+            if shortcut_script(binding) == script:
+                return None
+        except ValueError:
+            continue
+    return script
 
 
 def submit_key_script(config_path: Path | None = None) -> str:
@@ -446,35 +464,32 @@ def dispatch_desktop_action(action: str) -> None:
             stderr=subprocess.DEVNULL,
         )
         return
-    key_script = {
-        "submit": command_key_script(
-            "composer.submit",
-            submit_key_script(),
-        ),
-        "stop": "key code 53",
-        "term": "key code 50 using control down",
-        "pin": command_key_script(
-            "toggleThreadPin",
-            'keystroke "p" using {command down, option down}',
-        ),
-        "new": command_key_script(
-            "newTask",
-            'keystroke "n" using command down',
-        ),
-        "fork": command_key_script(
-            "forkThread",
-            'keystroke "f" using {command down, option down}',
-        ),
-        "fast": command_key_script(
-            "composer.toggleFastMode",
-            'keystroke "t" using {command down, option down}',
-        ),
-        "mic": command_key_script(
-            "realtimeVoice.toggleMicrophoneMute",
-            'keystroke "m" using {command down, option down}',
-        ),
-    }.get(action)
-    if key_script is None:
+    commands = {
+        "submit": ("composer.submit", None),
+        "pin": ("toggleThreadPin", 'keystroke "p" using {command down, option down}'),
+        "new": ("newTask", 'keystroke "n" using command down'),
+        # These commands have no default in current Desktop builds. In
+        # particular, guessing Command+Alt+M can invoke a comment action.
+        "fork": ("forkThread", None),
+        "fast": ("composer.toggleFastMode", None),
+        "mic": ("realtimeVoice.toggleMicrophoneMute", None),
+    }
+    if action in commands:
+        command, fallback = commands[action]
+        if action == "submit":
+            fallback = submit_key_script()
+        key_script = command_key_script(command, fallback)
+        if key_script is None:
+            print(
+                f"Codex {action} skipped. Configure a valid shortcut for "
+                f"{command} in {KEYBINDINGS_PATH}.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+    elif action in {"stop", "term"}:
+        key_script = "key code 53" if action == "stop" else "key code 50 using control down"
+    else:
         raise ValueError(f"Unsupported Codex desktop action: {action}")
     script = f"""
 tell application id "com.openai.codex" to activate
@@ -629,15 +644,14 @@ def find_codex_binary() -> str:
     if configured:
         return configured
     for candidate in CODEX_BINARY_CANDIDATES:
-        if candidate.exists():
+        if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
-    result = subprocess.run(
-        ["/usr/bin/which", "codex"],
-        check=True,
-        capture_output=True,
-        text=True,
+    installed = shutil.which("codex")
+    if installed:
+        return installed
+    raise FileNotFoundError(
+        "Codex CLI not found. Install Codex Desktop or set OPEN_CODEX_MICRO_CODEX_BIN."
     )
-    return result.stdout.strip()
 
 
 class AppServerClient:
@@ -654,6 +668,7 @@ class AppServerClient:
             env={**os.environ, "RUST_LOG": "error"},
         )
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._pending: dict[int, queue.Queue] = {}
         self._next_id = 0
         self._notifications: list[Callable[[dict], None]] = []
@@ -664,18 +679,22 @@ class AppServerClient:
             daemon=True,
         )
         self._reader.start()
-        self.request(
-            "initialize",
-            {
-                "clientInfo": {
-                    "name": "open_codex_micro",
-                    "title": "openCodexMicro",
-                    "version": "0.3.2",
+        try:
+            self.request(
+                "initialize",
+                {
+                    "clientInfo": {
+                        "name": "open_codex_micro",
+                        "title": "openCodexMicro",
+                        "version": "0.3.2",
+                    },
+                    "capabilities": {"experimentalApi": True},
                 },
-                "capabilities": {"experimentalApi": True},
-            },
-        )
-        self.notify("initialized")
+            )
+            self.notify("initialized")
+        except Exception:
+            self.close()
+            raise
 
     def on_notification(self, callback: Callable[[dict], None]) -> None:
         self._notifications.append(callback)
@@ -714,10 +733,16 @@ class AppServerClient:
             )
 
     def _send(self, message: dict) -> None:
-        if self.process.poll() is not None or self.process.stdin is None:
-            raise RuntimeError("Codex app-server is not running")
-        self.process.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
-        self.process.stdin.flush()
+        # The usage request runs concurrently with the inventory reader.
+        with self._write_lock:
+            if (
+                self._closing.is_set()
+                or self.process.poll() is not None
+                or self.process.stdin is None
+            ):
+                raise RuntimeError("Codex app-server is not running")
+            self.process.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
+            self.process.stdin.flush()
 
     def request(
         self,
@@ -747,15 +772,25 @@ class AppServerClient:
         self._send({"method": method, "params": params or {}})
 
     def close(self) -> None:
-        self._closing.set()
-        if self.process.poll() is not None:
-            return
-        try:
-            if self.process.stdin is not None:
-                self.process.stdin.close()
-        except OSError:
-            pass
-        self.process.terminate()
+        with self._write_lock:
+            if self._closing.is_set():
+                return
+            self._closing.set()
+            try:
+                if self.process.stdin is not None:
+                    self.process.stdin.close()
+            except OSError:
+                pass
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=1)
+        self._reader.join(timeout=1)
+        if not self._reader.is_alive() and self.process.stdout is not None:
+            self.process.stdout.close()
 
 
 class RolloutTail:
@@ -1000,9 +1035,23 @@ class RolloutWatcher:
         selected = tuple(
             dict.fromkeys(path.resolve() for path in files)
         )[:MAX_WATCHED_ROLLOUTS]
-        normalized = tuple(sorted(selected))
+        # Current Desktop keeps the .jsonl path in thread/list while idle
+        # rollouts live in .jsonl.zst. Watch the directory until restored and
+        # include file availability in the set used to skip reconfiguration.
+        normalized = tuple(sorted(path for path in selected if path.is_file()))
         directories: set[Path] = set()
-        for path in normalized:
+        if not selected:
+            # The first task in an empty inventory has no rollout fd yet.
+            home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+            sessions = home / "sessions"
+            current = sessions / time.strftime("%Y/%m/%d")
+            while current != home:
+                if current.is_dir():
+                    directories.add(current.resolve())
+                current = current.parent
+            if not directories and home.is_dir():
+                directories.add(home.resolve())
+        for path in selected:
             parent = path.parent
             while True:
                 directories.add(parent)
@@ -1146,8 +1195,10 @@ class RolloutWatcher:
             kernel_queue.close()
 
     def close(self) -> None:
-        self._stopped.set()
         with self._configured:
+            if self._stopped.is_set():
+                return
+            self._stopped.set()
             self._configured.notify_all()
         self._wake()
         self._thread.join(timeout=2)
@@ -1339,7 +1390,12 @@ def title_of(thread: dict) -> str:
 def usage_windows(response: dict | None) -> list[dict]:
     if not isinstance(response, dict):
         return []
-    snapshot = response.get("rateLimits") or {}
+    # Other buckets can have independent weekly limits. Never pick an
+    # arbitrary model's quota when the account-level Codex bucket is absent.
+    buckets = response.get("rateLimitsByLimitId")
+    snapshot = buckets.get("codex") if isinstance(buckets, dict) else None
+    if not isinstance(snapshot, dict):
+        snapshot = response.get("rateLimits")
     if not isinstance(snapshot, dict):
         return []
     windows = []
@@ -1440,6 +1496,7 @@ class NativeCodex:
         self._first_run = not bool(self._seen)
         self._usage: dict = {"windows": []}
         self._last_usage_refresh = 0.0
+        self._usage_pending = False
         self._state = {
             "connected": False,
             "source": "native",
@@ -1447,6 +1504,7 @@ class NativeCodex:
             "usage": self._usage,
             "usageSource": "native",
             "usageAvailable": False,
+            "usagePending": True,
             "error": "Starting Codex app-server",
             "updatedAt": int(time.time() * 1000),
         }
@@ -1646,6 +1704,19 @@ class NativeCodex:
                 or normalized in self._ignored_rollouts
             ):
                 continue
+            known = self._all_threads_by_path.get(normalized)
+            if known is not None:
+                # Restoring a compressed thread must not promote it merely
+                # because decompression gave the file a new mtime.
+                tail = RolloutTail(path, recent_bytes=RECENT_ROLLOUT_BYTES)
+                self._tails[normalized] = tail
+                changed = tail.update() or changed
+                self._apply_read_receipt(known, tail)
+                if tail.started_at > max(tail.completed_at, self._activity_at(known)):
+                    known["recencyAt"] = tail.started_at
+                    self._merge_threads()
+                watch_changed = True
+                continue
             thread, permanently_ignored = self._rollout_metadata(path)
             if thread is None:
                 if permanently_ignored:
@@ -1676,11 +1747,25 @@ class NativeCodex:
             )
         if watch_changed and self._watcher is not None:
             self._watcher.configure(
-                [Path(path) for path in self._tails]
+                [
+                    Path(path)
+                    for path, thread in self._all_threads_by_path.items()
+                    if thread.get("hostId", "local") == "local"
+                ]
             )
             for tail in self._tails.values():
                 tail.update()
         return changed
+
+    def _apply_read_receipt(self, thread: dict, tail: RolloutTail) -> None:
+        # Desktop receipts cover the inventory snapshot, not a newer completion
+        # that may have raced the list call. updatedAt has second precision.
+        if thread.get("_unread") is not False or not tail.completed_at:
+            return
+        updated_at = self._activity_at({"updatedAt": thread.get("updatedAt")})
+        if updated_at and tail.completed_at <= updated_at + 999:
+            thread_id = thread["id"]
+            self._seen[thread_id] = max(self._seen.get(thread_id, 0), tail.completed_at)
 
     def _load_seen(self) -> dict[str, int]:
         try:
@@ -1748,8 +1833,12 @@ class NativeCodex:
             },
         )
         known_threads = response.get("data") or []
+        read_states = response.get("readStates") or {}
         for thread in known_threads:
             thread["hostId"] = "local"
+            receipt = read_states.get(thread["id"])
+            if isinstance(receipt, dict) and "firstUnread" in receipt:
+                thread["_unread"] = receipt["firstUnread"] is not None
         known_ids = {
             str(thread.get("id") or "")
             for thread in known_threads
@@ -1775,30 +1864,36 @@ class NativeCodex:
             for key, thread in self._all_threads_by_path.items()
             if thread.get("hostId", "local") != "local"
         }
-        for index, thread in enumerate(merged_threads):
+        visible_ids = {
+            thread["id"] for thread in self._threads
+            if thread.get("hostId") == "local"
+        }
+        for thread in merged_threads:
             path = thread.get("path")
             if not path:
                 continue
             normalized = str(Path(path).resolve())
             active_paths.append(normalized)
-            active_path_set.add(normalized)
             self._all_threads_by_path[normalized] = thread
+            if not Path(normalized).is_file():
+                # Leave no zero-offset tail for a compressed file. On restore
+                # the discovery path will attach a bounded tail and a watcher.
+                continue
+            active_path_set.add(normalized)
             tail = self._tails.get(normalized)
             if tail is None:
                 # A fork can copy tens of MB of history. The current lifecycle
                 # is always near the append edge, so visible tasks read only a
                 # bounded tail while background tasks begin at EOF.
+                visible = thread["id"] in visible_ids
                 tail = RolloutTail(
                     normalized,
-                    start_at_end=index >= SLOT_COUNT,
-                    recent_bytes=(
-                        RECENT_ROLLOUT_BYTES
-                        if index < SLOT_COUNT
-                        else None
-                    ),
+                    start_at_end=not visible,
+                    recent_bytes=RECENT_ROLLOUT_BYTES if visible else None,
                 )
                 self._tails[normalized] = tail
             lifecycle_changed = tail.update() or lifecycle_changed
+            self._apply_read_receipt(thread, tail)
         self._tails = {
             path: tail
             for path, tail in self._tails.items()
@@ -1819,20 +1914,42 @@ class NativeCodex:
             for thread in self._threads:
                 key = self._tail_key(thread)
                 tail = self._tails.get(key) if key else None
-                if tail and tail.completed_at:
+                if tail and tail.completed_at and not thread.get("_unread"):
                     self._seen[thread["id"]] = tail.completed_at
             self._first_run = False
             self._save_seen()
         return lifecycle_changed
 
     def _refresh_rate_limits(self) -> None:
-        assert self._client is not None
-        response = self._client.request("account/rateLimits/read")
-        self._usage = {
-            "windows": usage_windows(response),
-            "updatedAt": int(time.time() * 1000),
-        }
-        self._last_usage_refresh = time.monotonic()
+        """Keep network latency and quota errors off the rollout event loop."""
+        if self._usage_pending:
+            return
+        client = self._client
+        assert client is not None
+        self._usage_pending = True
+
+        def read_usage() -> None:
+            windows = []
+            try:
+                response = client.request(
+                    "account/rateLimits/read", {"excludeResetCreditDetails": True}
+                )
+                windows = usage_windows(response)
+            except (RuntimeError, OSError, ValueError, OverflowError, queue.Empty) as error:
+                try:
+                    print(
+                        f"Codex usage unavailable ({type(error).__name__}).",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                except (OSError, ValueError):
+                    pass
+            finally:
+                self._events.put(("usage", client, windows))
+
+        threading.Thread(
+            target=read_usage, name="codex-usage-read", daemon=True
+        ).start()
 
     def _publish(self, error: str | None = None) -> bool:
         slots = []
@@ -1873,6 +1990,11 @@ class NativeCodex:
                 # Rollout lifecycle is authoritative for Desktop tasks whose
                 # app-server inventory can remain idle during an active turn.
                 status = "thinking"
+            elif thread.get("_unread") and (
+                thread["id"] not in self._seen
+                or self._activity_at(thread) > self._seen[thread["id"]]
+            ):
+                status = "complete"
             elif completed_at > self._seen.get(thread["id"], 0):
                 status = "complete"
             else:
@@ -1900,6 +2022,7 @@ class NativeCodex:
                 "slots": slots,
                 "usage": deepcopy(self._usage),
                 "usageSource": "native",
+                "usagePending": self._usage_pending and error is None,
                 "usageAvailable": bool(
                     error is None and self._usage.get("updatedAt") and
                     usage_has_weekly_window(self._usage)
@@ -1914,6 +2037,7 @@ class NativeCodex:
                 "usage",
                 "usageSource",
                 "usageAvailable",
+                "usagePending",
                 "error",
             )
             if all(
@@ -1976,7 +2100,7 @@ class NativeCodex:
             ):
                 return False, False
             self._refresh_rate_limits()
-            return True, False
+            return False, False
         if method == "thread/status/changed":
             return (
                 self._update_thread_status(
@@ -1985,6 +2109,20 @@ class NativeCodex:
                 ),
                 False,
             )
+        if method == "thread/readState/changed":
+            receipt = params.get("readState") or {}
+            if "firstUnread" not in receipt:
+                return False, False
+            for thread in self._local_threads or self._threads:
+                if thread["id"] == params.get("threadId"):
+                    unread = receipt["firstUnread"] is not None
+                    thread["_unread"] = unread
+                    if unread:
+                        self._seen.pop(thread["id"], None)
+                    else:
+                        self._seen[thread["id"]] = int(time.time() * 1000)
+                    return True, False
+            return False, False
         if method == "turn/started":
             thread_id = str(params.get("threadId") or "")
             known = any(
@@ -2214,6 +2352,10 @@ class NativeCodex:
             GLOBAL_STATE_PATH,
             lambda: self._events.put(("global_state", time.monotonic())),
         )
+        if self._stopped.is_set():
+            # A disconnect can race startup before close() sees this watcher.
+            self._global_state_watcher.close()
+            return
         retry = 0
         while not self._stopped.is_set():
             try:
@@ -2221,6 +2363,8 @@ class NativeCodex:
                 self._client.on_notification(self._on_notification)
                 self._watcher = RolloutWatcher(self._on_rollout_event)
                 self._refresh_inventory()
+                self._usage_pending = False
+                self._usage = {"windows": []}
                 self._refresh_rate_limits()
                 self._publish()
                 retry = 0
@@ -2235,7 +2379,6 @@ class NativeCodex:
                     if now >= next_usage:
                         self._refresh_rate_limits()
                         next_usage = time.monotonic() + USAGE_SECONDS
-                        self._publish()
                         continue
                     if inventory_due is not None and now >= inventory_due:
                         for directory in tuple(
@@ -2312,11 +2455,18 @@ class NativeCodex:
                             item_changed, item_inventory = (
                                 self._handle_notification(item[1])
                             )
-                            if (
-                                item[1].get("method")
-                                == "account/rateLimits/updated"
-                            ):
-                                next_usage = time.monotonic() + USAGE_SECONDS
+                        elif item[0] == "opened":
+                            item_changed = self._apply_opened(item[1], item[2])
+                            item_inventory = False
+                        elif item[0] == "usage":
+                            if item[1] is not self._client:
+                                continue
+                            self._usage_pending = False
+                            self._last_usage_refresh = time.monotonic()
+                            self._usage = {"windows": item[2]}
+                            if item[2]:
+                                self._usage["updatedAt"] = int(time.time() * 1000)
+                            item_changed, item_inventory = True, False
                         elif item[0] == "filesystem":
                             item_changed, item_inventory = (
                                 self._handle_filesystem(
@@ -2375,10 +2525,6 @@ class NativeCodex:
                         self._publish()
                     elif changed:
                         inventory_pending_changed = True
-                    if time.monotonic() >= next_usage:
-                        self._refresh_rate_limits()
-                        next_usage = time.monotonic() + USAGE_SECONDS
-                        self._publish()
             except Exception as error:
                 self._publish(str(error))
                 retry += 1
@@ -2485,33 +2631,36 @@ class NativeCodex:
             show_native_navigation_notice()
         self._mark_thread_opened(thread_id, host_id)
 
-    def _mark_thread_opened(self, thread_id: str, host_id: str) -> None:
+    def _mark_thread_opened(self, thread_id: str | None, host_id: str | None) -> None:
+        # D200 navigation runs on worker threads. Serialize read receipts with
+        # lifecycle changes so a delayed action cannot publish an older frame.
+        if self._monitor is not None:
+            self._events.put(("opened", thread_id, host_id))
+        elif self._apply_opened(thread_id, host_id):
+            self._publish()
+
+    def _apply_opened(self, thread_id: str | None, host_id: str | None) -> bool:
+        changed = False
         for thread in self._threads:
-            if (
+            if thread_id is not None and (
                 thread.get("id") != thread_id
                 or thread.get("hostId", "local") != host_id
             ):
                 continue
             key = self._tail_key(thread)
             tail = self._tails.get(key) if key else None
-            if tail and tail.completed_at:
-                self._seen[thread_id] = max(
-                    int(time.time() * 1000), tail.completed_at
+            if thread.get("_unread") or (tail and tail.completed_at):
+                thread["_unread"] = False
+                self._seen[thread["id"]] = max(
+                    int(time.time() * 1000), tail.completed_at if tail else 0
                 )
-                self._save_seen()
-                self._publish()
-            break
+                changed = True
+        if changed:
+            self._save_seen()
+        return changed
 
     def mark_all_read(self) -> None:
-        for thread in self._threads:
-            key = self._tail_key(thread)
-            tail = self._tails.get(key) if key else None
-            if tail and tail.completed_at:
-                self._seen[thread["id"]] = max(
-                    int(time.time() * 1000), tail.completed_at
-                )
-        self._save_seen()
-        self._publish()
+        self._mark_thread_opened(None, None)
 
     def desktop_action(self, action: str, pressed: bool = True) -> None:
         if action == "mark-read":
@@ -2587,6 +2736,7 @@ class CodexStateAdapter:
             "usage": {"windows": []},
             "usageSource": "cdp",
             "usageAvailable": False,
+            "usagePending": False,
             "error": "Waiting for Codex Bridge",
             "updatedAt": int(time.time() * 1000),
         }
@@ -2605,10 +2755,12 @@ class CodexStateAdapter:
         usage: dict | None = None,
         usage_source: str | None = None,
         usage_available: bool | None = None,
+        usage_pending: bool = False,
     ) -> dict:
         slots = []
         for index, raw in enumerate((payload.get("slots") or [])[:SLOT_COUNT]):
             if not isinstance(raw, dict) or not raw.get("threadKey"):
+                slots.append({})
                 continue
             slots.append({
                 "id": index,
@@ -2635,6 +2787,7 @@ class CodexStateAdapter:
             "usage": usage if isinstance(usage, dict) else {"windows": []},
             "usageSource": usage_source,
             "usageAvailable": bool(usage_available),
+            "usagePending": usage_pending,
             "error": None,
             "updatedAt": int(payload.get("updatedAt") or time.time() * 1000),
         }
@@ -2642,7 +2795,7 @@ class CodexStateAdapter:
     def _publish(self, state: dict) -> bool:
         compared = (
             "connected", "source", "slots", "usage", "usageSource",
-            "usageAvailable", "error"
+            "usageAvailable", "usagePending", "error"
         )
         with self._changed:
             if all(self._state.get(key) == state.get(key) for key in compared):
@@ -2696,6 +2849,7 @@ class CodexStateAdapter:
             native_usage = native_state.get("usage")
             native_available = bool(
                 native_state.get("connected") and
+                native_state.get("usageAvailable", True) and
                 isinstance(native_usage, dict) and
                 native_usage.get("updatedAt") and
                 usage_has_weekly_window(native_usage)
@@ -2709,6 +2863,7 @@ class CodexStateAdapter:
                 ),
                 usage_source="native",
                 usage_available=native_available,
+                usage_pending=bool(native_state.get("usagePending")),
             ))
             return
         except (
@@ -2726,8 +2881,12 @@ class CodexStateAdapter:
             if self._bridge_failure_since is None:
                 self._bridge_failure_since = time.monotonic()
 
+        # Hysteresis preserves the last good renderer frame during a reload.
+        # A newly attached D200 has no such frame to retain.
         with self._lock:
-            bridge_is_active = self._state.get("source") == "bridge"
+            bridge_is_active = (
+                self._state.get("source") == "bridge" and self._state.get("connected")
+            )
         failure_age = time.monotonic() - (self._bridge_failure_since or 0.0)
         if bridge_is_active and failure_age < self.FALLBACK_AFTER_SECONDS:
             return
@@ -2768,6 +2927,7 @@ class CodexStateAdapter:
     ) -> None:
         with self._lock:
             bridge_mode = self._state.get("source") == "bridge"
+            fallback = self._fallback
         slot_index = next(
             (
                 index
@@ -2786,12 +2946,20 @@ class CodexStateAdapter:
             )
             return
         normalized = str(thread_id).removeprefix("local:")
+        if host_id not in (None, "local"):
+            print(
+                "Remote or renderer task cannot open while Bridge is unavailable.",
+                file=sys.stderr, flush=True,
+            )
+            return
         if re.fullmatch(THREAD_UUID_PATTERN, normalized):
             subprocess.Popen(
                 ["/usr/bin/open", f"codex://threads/{quote(normalized, safe='')}"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            if fallback is not None:
+                fallback._mark_thread_opened(normalized, "local")
             return
         print(
             f"Temporary Codex task cannot open while Bridge is unavailable: {normalized}",

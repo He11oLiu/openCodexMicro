@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 from functools import lru_cache
 import hashlib
 import io
@@ -757,6 +758,7 @@ def icon_digest(state: dict) -> str:
         "slots": [
             {
                 "threadKey": item.get("threadKey"),
+                "hostId": item.get("hostId"),
                 "status": item.get("status"),
             }
             for item in state.get("slots", [])[:ACTIVE_SLOTS]
@@ -766,48 +768,60 @@ def icon_digest(state: dict) -> str:
     return hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()
 
 
-def load_cached_digest() -> str:
+def read_display_cache() -> dict:
     try:
         cached = json.loads(CACHE_PATH.read_text())
-        if cached.get("profileVersion") == PROFILE_VERSION:
-            return str(cached.get("digest") or "")
-    except (OSError, json.JSONDecodeError, TypeError):
-        pass
+        return cached if isinstance(cached, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def load_cached_digest() -> str:
+    cached = read_display_cache()
+    if cached.get("profileVersion") == PROFILE_VERSION:
+        return str(cached.get("digest") or "")
     return ""
 
 
+def load_cached_routes() -> list[dict]:
+    # The old frame stays visible until activation. Keep empty keys in place
+    # and retain the host even when a Bridge slot outlives its connection.
+    cached = read_display_cache()
+    threads = cached.get("threadIds")
+    hosts = cached.get("hostIds")
+    if not isinstance(threads, list):
+        return []
+    if not isinstance(hosts, list):
+        hosts = []
+    routes = []
+    for index, thread in enumerate(threads[:ACTIVE_SLOTS]):
+        host = hosts[index] if index < len(hosts) else None
+        routes.append({
+            "threadKey": thread if isinstance(thread, str) else "",
+            "hostId": host if isinstance(host, str) else None,
+            "title": "",
+        })
+    return routes
+
+
 def load_cached_slots() -> list[str]:
-    try:
-        cached = json.loads(CACHE_PATH.read_text())
-        # The physical screen keeps displaying the previous profile while a
-        # new version is prepared. Keep that exact button mapping across
-        # upgrades and replace it atomically only after upload succeeds.
-        return [
-            str(value)
-            for value in cached.get("threadIds", [])
-            if value
-        ][:ACTIVE_SLOTS]
-    except (OSError, json.JSONDecodeError, TypeError):
-        pass
-    return []
+    return [route["threadKey"] for route in load_cached_routes()]
 
 
 def load_cached_key_digests() -> dict[int, str]:
+    cached = read_display_cache()
+    keys = cached.get("keyDigests")
+    if cached.get("profileVersion") != PROFILE_VERSION or not isinstance(keys, dict):
+        return {}
     try:
-        cached = json.loads(CACHE_PATH.read_text())
-        if cached.get("profileVersion") != PROFILE_VERSION:
-            return {}
-        return {
-            int(index): str(digest)
-            for index, digest in (cached.get("keyDigests") or {}).items()
-        }
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return {int(index): str(digest) for index, digest in keys.items()}
+    except ValueError:
         return {}
 
 
 def save_cached_digest(
     digest: str,
-    thread_ids: list[str] | None = None,
+    routes: list[dict],
     key_digests: dict[int, str] | None = None,
 ) -> None:
     try:
@@ -818,7 +832,8 @@ def save_cached_digest(
                 {
                     "profileVersion": PROFILE_VERSION,
                     "digest": digest,
-                    "threadIds": list(thread_ids or []),
+                    "threadIds": [route.get("threadKey") or "" for route in routes],
+                    "hostIds": [route.get("hostId") for route in routes],
                     "keyDigests": {
                         str(index): value
                         for index, value in (key_digests or {}).items()
@@ -852,17 +867,24 @@ def run(
     runtime_applied_digest = "" if force_profile else load_cached_digest()
     from native_codex import CodexStateAdapter
 
-    native_adapter = CodexStateAdapter()
-    while not stopped:
+    def run_session() -> None:
+        # Workers can outlive a bounded join during a slow Bridge request.
+        # Give each HID session its own closure so those workers cannot adopt
+        # the next keyboard's stop event, queues, executor or adapter.
+        nonlocal runtime_applied_digest, reconnect_attempt, last_connection_error
         device = None
+        native_adapter = None
         session_stop = threading.Event()
         state_thread = None
         action_thread = None
         render_thread = None
         agent_executor = None
-        retry_delay = 0.0
         try:
             device = D200()
+            # A missing keyboard should not keep the fallback app-server,
+            # rollout watchers or Bridge polling active.
+            native_adapter = CodexStateAdapter()
+            last_connection_error = ""
             # A disk digest cannot prove that the D200 still contains a complete
             # profile after a USB disconnect, interrupted transfer, or power
             # loss. Force the first live frame of every HID session to contain
@@ -876,10 +898,7 @@ def run(
             # The D200 may still show the previous version while the complete
             # replacement is rendered and transferred. Its cached mapping
             # remains authoritative until the replacement upload commits.
-            active_thread_routes = [
-                {"threadKey": thread_id, "hostId": None, "title": ""}
-                for thread_id in load_cached_slots()
-            ]
+            active_thread_routes = load_cached_routes()
             last_keep_alive = time.monotonic()
             stable_since = time.monotonic()
             state_ready = threading.Event()
@@ -935,20 +954,26 @@ def run(
                     prepared_profiles.put_nowait(value)
 
             def poll_state() -> None:
-                # Revision zero is the adapter's private "starting" placeholder,
-                # not a displayable framebuffer. Waiting for revision one avoids
-                # a full offline upload immediately followed by the real frame.
                 native_revision = 0
                 while not stopped and not session_stop.is_set():
-                    revision, state = native_adapter.wait_for_change(
-                        native_revision,
-                        timeout=0.5,
-                    )
+                    if once:
+                        # A manual refresh exits after one frame and cannot
+                        # patch in the result of a late usage request.
+                        state = wait_for_initial_snapshot(native_adapter)
+                    else:
+                        revision, state = native_adapter.wait_for_change(
+                            native_revision,
+                            timeout=0.5,
+                        )
+                        if revision == native_revision:
+                            continue
+                        native_revision = revision
+                        # The local app-server can still be starting when
+                        # the adapter first switches to native-local.
+                        if not state.get("connected") and state.get("usagePending"):
+                            continue
                     if stopped or session_stop.is_set():
                         return
-                    if revision == native_revision:
-                        continue
-                    native_revision = revision
                     now = time.monotonic()
                     digest = icon_digest(state)
                     with refresh_condition:
@@ -959,6 +984,9 @@ def run(
                                 "changedAt": now,
                             }
                             replace_prepared(None)
+                            # B -> C -> B can discard a queued B before the
+                            # renderer sees C. B must be rendered again then.
+                            rendered_signature[0] = None
                             refresh_condition.notify_all()
                             print(
                                 "D200 state change detected at "
@@ -967,6 +995,8 @@ def run(
                                 flush=True,
                             )
                     state_ready.set()
+                    if once:
+                        return
 
             def render_profiles() -> None:
                 fixed_icons = {
@@ -1046,6 +1076,8 @@ def run(
                         continue
 
                     with refresh_condition:
+                        if stopped or session_stop.is_set():
+                            return
                         if request["digest"] != target[0]["digest"]:
                             continue
                         replace_prepared(
@@ -1071,11 +1103,15 @@ def run(
                         )
 
             def dispatch_actions() -> None:
+                held_mic: int | None = None
+
                 def dispatch_agent(
                     index: int,
                     route: dict | None,
                     captured_at: float,
                 ) -> None:
+                    if stopped or session_stop.is_set():
+                        return
                     try:
                         outcome = dispatch_queued_action(
                             native_adapter,
@@ -1111,6 +1147,8 @@ def run(
                         )
                     except queue.Empty:
                         continue
+                    if stopped or session_stop.is_set():
+                        break
                     try:
                         dispatched_at = time.monotonic()
                         phase = "down" if pressed else "up"
@@ -1138,6 +1176,9 @@ def run(
                                 flush=True,
                             )
                             continue
+                        if ACTION_KEYS.get(index) == "mic":
+                            # A lost response can still mean dictation started.
+                            held_mic = index if pressed else None
                         if outcome == ACTION_FAILED:
                             continue
                         elapsed = time.monotonic() - captured_at
@@ -1152,6 +1193,10 @@ def run(
                         log_dispatch_error(
                             f"Codex action dispatch failed: {error}"
                         )
+                # USB disconnect or daemon shutdown can swallow the physical
+                # release. Finish the hold in order, on this session's worker.
+                if held_mic is not None:
+                    dispatch_surface_action(native_adapter, held_mic, False)
 
             state_thread = threading.Thread(
                 target=poll_state,
@@ -1208,10 +1253,10 @@ def run(
             activation_due = None
             upload_changed_at = None
             while not stopped:
-                now = time.monotonic()
                 event = device.read_button(
                     1 if upload_reports is not None else 50
                 )
+                now = time.monotonic()
                 if event:
                     index, pressed = event
                     last_button_at = now
@@ -1281,10 +1326,7 @@ def run(
                                 runtime_applied_digest = applied_digest[0]
                                 save_cached_digest(
                                     applied_digest[0],
-                                    [
-                                        str(route.get("threadKey") or "")
-                                        for route in active_thread_routes
-                                    ],
+                                    active_thread_routes,
                                     applied_key_digests,
                                 )
                                 print(
@@ -1352,10 +1394,7 @@ def run(
                     runtime_applied_digest = applied_digest[0]
                     save_cached_digest(
                         applied_digest[0],
-                        [
-                            str(route.get("threadKey") or "")
-                            for route in active_thread_routes
-                        ],
+                        active_thread_routes,
                         applied_key_digests,
                     )
                     print(
@@ -1400,22 +1439,6 @@ def run(
                 # still yields to the state and action threads between reports.
                 if upload_reports is not None:
                     time.sleep(0.001)
-        except OSError as error:
-            reconnect_attempt += 1
-            if once:
-                raise
-            retry_delay = reconnect_delay(error, reconnect_attempt)
-            message = str(error)
-            now = time.monotonic()
-            if message != last_connection_error or now - last_connection_log_at >= 10:
-                print(
-                    f"D200 connection lost: {error}; "
-                    f"reconnecting in {retry_delay:.1f}s.",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                last_connection_error = message
-                last_connection_log_at = now
         finally:
             session_stop.set()
             if state_thread is not None:
@@ -1433,9 +1456,51 @@ def run(
                     device.close()
                 except OSError:
                     pass
-        if retry_delay and not stopped:
-            time.sleep(retry_delay)
-    native_adapter.close()
+            if native_adapter is not None:
+                native_adapter.close()
+
+    while not stopped:
+        try:
+            run_session()
+            return
+        except OSError as error:
+            reconnect_attempt += 1
+            if once:
+                raise
+            retry_delay = reconnect_delay(error, reconnect_attempt)
+            message = str(error)
+            now = time.monotonic()
+            if message != last_connection_error or (
+                not isinstance(error, D200NotFoundError)
+                and now - last_connection_log_at >= 10
+            ):
+                print(
+                    f"D200 connection lost: {error}; "
+                    f"reconnecting in {retry_delay:.1f}s.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                last_connection_error = message
+                last_connection_log_at = now
+            if retry_delay and not stopped:
+                time.sleep(retry_delay)
+
+
+def wait_for_initial_snapshot(adapter: object) -> dict:
+    """Allow the first asynchronous usage read to finish for one-shot commands."""
+    deadline = time.monotonic() + 12
+    revision, state = adapter.wait_for_change(-1, timeout=0)
+    while not state.get("connected") or state.get("usagePending"):
+        now = time.monotonic()
+        if state.get("connected"):
+            deadline = min(deadline, now + 5)
+        if now >= deadline:
+            break
+        previous_revision = revision
+        revision, state = adapter.wait_for_change(revision, timeout=deadline - now)
+        if revision == previous_revision:
+            break
+    return state
 
 
 def main() -> int:
@@ -1477,24 +1542,19 @@ def main() -> int:
         if args.state or args.native_state:
             from native_codex import CodexStateAdapter, NativeCodex
 
-            adapter = (
-                NativeCodex(enable_remote=True)
-                if args.native_state
-                else CodexStateAdapter()
-            )
-            try:
-                deadline = time.time() + 12
-                revision = -1
-                state = adapter.snapshot()
-                while not state.get("connected") and time.time() < deadline:
-                    revision, state = adapter.wait_for_change(
-                        revision,
-                        timeout=max(0.0, deadline - time.time()),
-                    )
-                print(json.dumps(state, ensure_ascii=False, default=str))
-                return 0 if state.get("connected") else 1
-            finally:
-                adapter.close()
+            # Keep monitor diagnostics separate from the JSON on stdout.
+            with redirect_stdout(sys.stderr):
+                adapter = (
+                    NativeCodex(enable_remote=True)
+                    if args.native_state
+                    else CodexStateAdapter()
+                )
+                try:
+                    state = wait_for_initial_snapshot(adapter)
+                finally:
+                    adapter.close()
+            print(json.dumps(state, ensure_ascii=False, default=str))
+            return 0 if state.get("connected") else 1
         refresh_profile = args.refresh_profile
         run(
             once=refresh_profile,

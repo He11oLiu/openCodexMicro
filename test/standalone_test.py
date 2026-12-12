@@ -236,6 +236,12 @@ class ProtocolTests(unittest.TestCase):
         }
         self.assertEqual(D200.icon_digest(state), D200.icon_digest(changed))
 
+    def test_host_change_updates_mapping_even_if_pixels_do_not_change(self):
+        slot = {"threadKey": "thread-a", "status": "thinking"}
+        remote = {"slots": [{**slot, "hostId": "renderer"}]}
+        local = {"slots": [{**slot, "hostId": "local"}]}
+        self.assertNotEqual(D200.icon_digest(remote), D200.icon_digest(local))
+
     def test_profile_reports_reconstruct_payload(self):
         profile = bytes(range(256)) * 9
         reports = list(D200.D200.profile_reports(object(), profile))
@@ -288,6 +294,167 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(D200.reconnect_delay(missing, 2), 1.0)
         self.assertEqual(D200.reconnect_delay(missing, 100), 5.0)
         self.assertEqual(D200.reconnect_delay(OSError("write failed"), 100), 10.0)
+
+    def test_missing_usb_device_does_not_launch_codex(self):
+        native = Mock()
+        with (
+            patch.dict(D200.sys.modules, {"native_codex": native}),
+            patch.object(D200.signal, "signal"),
+            patch.object(D200, "load_cached_digest", return_value=""),
+            patch.object(D200, "D200", side_effect=D200.D200NotFoundError()),
+            self.assertRaises(D200.D200NotFoundError),
+        ):
+            D200.run(once=True)
+        native.CodexStateAdapter.assert_not_called()
+
+    def test_state_diagnostic_waits_for_initial_usage_and_emits_only_json(self):
+        native = Mock()
+        adapter = native.CodexStateAdapter.return_value
+        ready = {"connected": True, "usagePending": False, "usageAvailable": True}
+        adapter.wait_for_change.side_effect = [
+            (0, {"connected": False}),
+            (1, {"connected": True, "usagePending": True}),
+            (2, ready),
+        ]
+        adapter.close.side_effect = lambda: print("monitor closed")
+        with (
+            patch.dict(D200.sys.modules, {"native_codex": native}),
+            patch.object(D200.sys, "argv", ["d200.py", "--state"]),
+            patch.object(D200.sys, "stdout", new_callable=io.StringIO) as output,
+            patch.object(D200.sys, "stderr", new_callable=io.StringIO) as logs,
+        ):
+            self.assertEqual(D200.main(), 0)
+            self.assertEqual(json.loads(output.getvalue()), ready)
+            self.assertIn("monitor closed", logs.getvalue())
+        native.NativeCodex.assert_not_called()
+
+    def test_state_diagnostic_returns_connected_slots_on_usage_timeout(self):
+        adapter = Mock()
+        pending = {"connected": True, "usagePending": True, "slots": [{}]}
+        adapter.wait_for_change.return_value = (1, pending)
+        self.assertEqual(D200.wait_for_initial_snapshot(adapter), pending)
+        self.assertEqual(adapter.wait_for_change.call_count, 2)
+        self.assertLessEqual(adapter.wait_for_change.call_args.kwargs["timeout"], 5)
+
+    def test_disconnect_and_one_shot_exit_release_adapter(self):
+        for error in [None, OSError("read error")]:
+            native = Mock()
+            device = Mock()
+            device.read_button.return_value = None
+            device.read_button.side_effect = error
+            with (
+                self.subTest(error=error),
+                patch.dict(D200.sys.modules, {"native_codex": native}),
+                patch.object(D200.signal, "signal"),
+                patch.object(D200.sys, "stdout"),
+                patch.object(D200, "read_display_cache", return_value={}),
+                patch.object(D200, "D200", return_value=device),
+            ):
+                if error:
+                    with self.assertRaisesRegex(OSError, "read error"):
+                        D200.run(once=True, output_writes=False)
+                else:
+                    D200.run(once=True, output_writes=False)
+                native.CodexStateAdapter.return_value.close.assert_called_once()
+                device.close.assert_called_once()
+
+    def test_reconnect_does_not_reuse_old_dispatcher_or_queued_agent(self):
+        old_device, new_device = Mock(), Mock()
+        old_adapter, new_adapter = Mock(), Mock()
+        old_pool, new_pool = Mock(), Mock()
+        native = Mock()
+        native.CodexStateAdapter.side_effect = [old_adapter, new_adapter]
+        handlers = []
+        blocked = D200.threading.Event()
+        release = D200.threading.Event()
+        opened = D200.threading.Event()
+        dispatchers = []
+
+        def slow_action(*args, **kwargs):
+            dispatchers.append(D200.threading.current_thread())
+            blocked.set()
+            release.wait(timeout=5)
+
+        def unplug():
+            self.assertTrue(blocked.wait(timeout=1))
+            raise OSError("disconnected")
+
+        def reconnect():
+            # The old dispatcher missed the bounded join. Its in-flight
+            # request returns only after a new action queue exists.
+            release.set()
+            dispatchers[0].join(timeout=0.5)
+            self.assertFalse(dispatchers[0].is_alive())
+            # Also simulate a pool job already taken before cancellation.
+            run_agent, *args = old_pool.submit.call_args.args
+            run_agent(*args)
+            old_adapter.open_thread.assert_not_called()
+            new_adapter.open_thread.assert_not_called()
+            return (0, True)
+
+        def finish():
+            self.assertTrue(opened.wait(timeout=1))
+            handlers[0]()
+
+        old_adapter.desktop_action.side_effect = slow_action
+        new_adapter.open_thread.side_effect = lambda *args, **kwargs: opened.set()
+        new_pool.submit.side_effect = lambda task, *args: task(*args)
+        old_reads = iter([lambda: (0, True), lambda: (8, True), unplug])
+        new_reads = iter([reconnect, finish])
+        old_device.read_button.side_effect = lambda _: next(old_reads)()
+        new_device.read_button.side_effect = lambda _: next(new_reads)()
+        with (
+            patch.dict(D200.sys.modules, {"native_codex": native}),
+            patch.object(D200.signal, "signal", side_effect=lambda _, fn: handlers.append(fn)),
+            patch.object(D200.sys, "stdout"),
+            patch.object(D200.sys, "stderr"),
+            patch.object(D200, "read_display_cache", return_value={}),
+            patch.object(D200, "load_cached_routes", side_effect=[
+                [{"threadKey": "old"}], [{"threadKey": "new"}],
+            ]),
+            patch.object(D200, "reconnect_delay", return_value=0),
+            patch.object(D200, "D200", side_effect=[old_device, new_device]),
+            patch.object(D200, "ThreadPoolExecutor", side_effect=[old_pool, new_pool]),
+        ):
+            D200.run(output_writes=False)
+        new_adapter.open_thread.assert_called_once_with("new", host_id=None, title="")
+        old_pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+
+    def test_disconnect_releases_held_mic_once_before_adapter_close(self):
+        for physical_release in (False, True):
+            native = Mock()
+            device = Mock()
+            adapter = native.CodexStateAdapter.return_value
+            delivered = D200.threading.Event()
+            phases = []
+
+            def observe(action, pressed):
+                phases.append((action, pressed))
+                if pressed != physical_release:
+                    delivered.set()
+
+            def unplug():
+                self.assertTrue(delivered.wait(timeout=1))
+                raise OSError("disconnected")
+
+            adapter.desktop_action.side_effect = observe
+            adapter.close.side_effect = lambda: phases.append("closed")
+            events = [lambda: (11, True)]
+            if physical_release:
+                events.append(lambda: (11, False))
+            events.append(unplug)
+            device.read_button.side_effect = lambda _: events.pop(0)()
+            with (
+                self.subTest(physical_release=physical_release),
+                patch.dict(D200.sys.modules, {"native_codex": native}),
+                patch.object(D200.signal, "signal"),
+                patch.object(D200.sys, "stdout"),
+                patch.object(D200, "read_display_cache", return_value={}),
+                patch.object(D200, "D200", return_value=device),
+                self.assertRaisesRegex(OSError, "disconnected"),
+            ):
+                D200.run(once=True, output_writes=False)
+            self.assertEqual(phases, [("mic", True), ("mic", False), "closed"])
 
     def test_usb_reconnect_forgets_every_applied_key_digest(self):
         digest, keys = D200.display_baseline_after_connect(
@@ -449,6 +616,34 @@ class ProtocolTests(unittest.TestCase):
                     D200.load_cached_slots(),
                     ["thread-a", "thread-b"],
                 )
+                self.assertIsNone(D200.load_cached_routes()[0]["hostId"])
+
+    def test_cache_preserves_physical_slot_indices_and_hosts_without_titles(self):
+        routes = [
+            {"threadKey": "first", "hostId": "local", "title": "First draft"},
+            {},
+            {"threadKey": "third", "hostId": "remote-a", "title": "Private draft"},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache.json"
+            with patch.object(D200, "CACHE_PATH", cache):
+                D200.save_cached_digest("frame", routes, {0: "image"})
+                self.assertNotIn("draft", cache.read_text())
+                self.assertEqual(D200.load_cached_slots(), ["first", "", "third"])
+                recovered = D200.load_cached_routes()
+        adapter = Mock()
+        D200.dispatch_queued_action(adapter, 2, True, recovered[2], 100, 100)
+        adapter.open_thread.assert_called_once_with("third", host_id="remote-a", title="")
+
+    def test_invalid_cache_shape_does_not_break_reconnect(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache.json"
+            with patch.object(D200, "CACHE_PATH", cache):
+                for value in (None, [], {"threadIds": "invalid", "keyDigests": []}):
+                    cache.write_text(json.dumps(value))
+                    self.assertEqual(D200.load_cached_digest(), "")
+                    self.assertEqual(D200.load_cached_routes(), [])
+                    self.assertEqual(D200.load_cached_key_digests(), {})
 
 
 if __name__ == "__main__":
